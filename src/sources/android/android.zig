@@ -233,6 +233,20 @@ var lock: state.SpinLock = .{};
 var initialized: bool = false;
 var jni_started: bool = false;
 var poll_countdown: u32 = 0;
+/// `pollEvents` calls that found no activity yet, up to the warning (#22).
+var activity_missing_calls: u32 = 0;
+
+/// How many `pollEvents` calls (frames) may pass with no activity before
+/// the one-time warning: about 10 s at 60 fps, far past any real startup.
+const ACTIVITY_WARN_AFTER_CALLS: u32 = 600;
+
+/// Count one call that found no activity. True exactly once, on the call
+/// that reaches `ACTIVITY_WARN_AFTER_CALLS`.
+fn activityMissing() bool {
+    if (activity_missing_calls > ACTIVITY_WARN_AFTER_CALLS) return false;
+    activity_missing_calls += 1;
+    return activity_missing_calls == ACTIVITY_WARN_AFTER_CALLS;
+}
 /// Set when `deviceAdded` refused a device because every record was taken.
 /// The JNI glue leaves a refused device unknown and only a re-enumeration
 /// offers it again, so `pollDue` keeps polling while this is set, even with
@@ -422,7 +436,18 @@ fn applyMotionSamples(device_id: i32, history: usize, reader: anytype) void {
 fn startJni() void {
     if (comptime is_android) {
         if (jni_started) return;
-        const activity = core_android.nativeActivity() orelse return;
+        const activity = core_android.nativeActivity() orelse {
+            // bgfx sets the activity on the game's labelle-core. Still none
+            // long after startup means this plugin was built against its
+            // own copy of labelle-core (the build did not pass it the
+            // game's core), so its input listener sits on a `core.android`
+            // nobody dispatches to: no gamepad input will ever arrive.
+            if (activityMissing()) std.log.scoped(.gamepad).warn(
+                "android: no activity on this plugin's labelle-core after {d} frames; it is likely not the game's labelle-core, so no gamepad input can arrive (check that the build gives the gamepad plugin the game's labelle-core)",
+                .{ACTIVITY_WARN_AFTER_CALLS},
+            );
+            return;
+        };
         jni_started = true;
         poll_countdown = POLL_EVERY_N_CALLS;
         ndk.labelle_gamepad_android_init(activity);
@@ -483,6 +508,7 @@ pub fn deinit() void {
     jni_started = false;
     initialized = false;
     poll_countdown = 0;
+    activity_missing_calls = 0;
     refused_pending.store(false, .release);
     lock.lock();
     pads = @splat(.{});
@@ -751,6 +777,26 @@ test "android: a quick plug and unplug still yields both events, in order" {
     try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
     try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
     try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+}
+
+test "android: a missing activity warns once, after ACTIVITY_WARN_AFTER_CALLS calls (#22)" {
+    fresh();
+    defer deinit();
+
+    var fired: u32 = 0;
+    var fired_at: u32 = 0;
+    for (1..ACTIVITY_WARN_AFTER_CALLS * 3) |call| {
+        if (activityMissing()) {
+            fired += 1;
+            fired_at = @intCast(call);
+        }
+    }
+    try testing.expectEqual(@as(u32, 1), fired);
+    try testing.expectEqual(ACTIVITY_WARN_AFTER_CALLS, fired_at);
+
+    // deinit starts the count over.
+    deinit();
+    try testing.expect(!activityMissing());
 }
 
 test "android: a hat press and release batched into one motion event is still a press" {
