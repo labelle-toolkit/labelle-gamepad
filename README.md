@@ -159,7 +159,8 @@ Windows game sees PlayStation and Switch pads.
 - **No build dependency.** SDL2 (2.0.6 or newer) is loaded at runtime; the
   game ships it: `SDL2.dll` next to the executable (or in System32; the
   current directory is never searched), `libSDL2-2.0.so.0` on Linux,
-  `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS. Without it the source
+  `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS (Homebrew's
+  `/opt/homebrew/lib` and `/usr/local/lib` too). Without it the source
   logs one warning and sees no controller.
 - **Event-free.** It never calls `SDL_PollEvent`, so it can run next to the
   SDL render backend, which owns SDL's event loop. It detects hotplug by

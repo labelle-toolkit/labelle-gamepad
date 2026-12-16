@@ -12,7 +12,8 @@
 //!   the source reads idle and logs one warning. The game ships SDL2 itself:
 //!   `SDL2.dll` next to the executable (or in System32; the current
 //!   directory is never searched), `libSDL2-2.0.so.0` on Linux,
-//!   `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS.
+//!   `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS (Homebrew's
+//!   `/opt/homebrew/lib` and `/usr/local/lib` are tried too).
 //! * **Event-free.** The source never calls `SDL_PollEvent`, so it can run
 //!   next to a backend that owns SDL's event loop (the SDL render backend).
 //!   Each refresh calls `SDL_GameControllerUpdate` (which also runs SDL's
@@ -201,7 +202,16 @@ const win = struct {
 /// Library names tried in order, per OS.
 const lib_names: []const [:0]const u8 = switch (os) {
     .windows => &.{"SDL2.dll"},
-    .macos => &.{ "libSDL2-2.0.0.dylib", "libSDL2.dylib", "@executable_path/../Frameworks/SDL2.framework/SDL2", "SDL2.framework/SDL2" },
+    // Homebrew's prefixes are not on dyld's default fallback path:
+    // /opt/homebrew on Apple Silicon, /usr/local on Intel.
+    .macos => &.{
+        "libSDL2-2.0.0.dylib",
+        "libSDL2.dylib",
+        "@executable_path/../Frameworks/SDL2.framework/SDL2",
+        "SDL2.framework/SDL2",
+        "/opt/homebrew/lib/libSDL2-2.0.0.dylib",
+        "/usr/local/lib/libSDL2-2.0.0.dylib",
+    },
     else => &.{ "libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so" },
 };
 
@@ -484,9 +494,10 @@ pub fn update() void {
     }
 }
 
-/// Open now, and its connect delivered.
+/// Open now, and every edge of the slot delivered: a reused slot whose old
+/// disconnect (and new connect) are still pending reads idle.
 fn live(p: *const Pad) bool {
-    return p.controller != null and p.reported;
+    return p.controller != null and p.reported and p.pending == 0;
 }
 
 pub fn isAvailable(slot: u32) bool {
@@ -518,6 +529,9 @@ const testing = std.testing;
 
 const Fake = struct {
     const Device = struct {
+        /// Ever plugged: an entry is never reused, since open controllers
+        /// point at it (as a real SDL handle outlives its device).
+        used: bool = false,
         present: bool = false,
         id: i32 = 0,
         is_gc: bool = true,
@@ -536,8 +550,8 @@ const Fake = struct {
 
     fn plug(label: [:0]const u8) *Device {
         for (&devices) |*d| {
-            if (d.present) continue;
-            d.* = .{ .present = true, .id = next_id, .label = label };
+            if (d.used) continue;
+            d.* = .{ .used = true, .present = true, .id = next_id, .label = label };
             next_id += 1;
             return d;
         }
@@ -790,6 +804,34 @@ test "sdl2: a pad found by update() reads idle until its connect is delivered" {
     try testing.expectEqual(@as(usize, 1), drain());
     update();
     try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+}
+
+test "sdl2: a pad in a reused slot reads idle until both pending edges are delivered" {
+    Fake.install();
+    defer deinit();
+
+    var full: [MAX_PADS]*Fake.Device = undefined;
+    for (&full) |*d| d.* = Fake.plug("Pad");
+    try testing.expectEqual(@as(usize, MAX_PADS), drain());
+
+    // Every slot is taken: unplug slot 3's pad and plug a new one before
+    // the drain, so the new pad reuses slot 3 with its disconnect pending.
+    full[3].present = false;
+    const fresh = Fake.plug("Fresh Pad");
+    fresh.buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    update();
+    try testing.expectEqual(@as(usize, 3), slotForInstance(fresh.id).?);
+    try testing.expect(!isAvailable(3));
+    try testing.expect(!isButtonDown(3, btn(.right_face_down)));
+
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[1].kind);
+    try testing.expectEqualStrings("Fresh Pad", evs[1].nameSlice());
+    update();
+    try testing.expect(isAvailable(3));
+    try testing.expect(isButtonPressed(3, btn(.right_face_down)));
 }
 
 test "sdl2: event-free; flushes SDL's queue only when no video subsystem owns it" {
