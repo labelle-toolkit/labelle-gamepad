@@ -7,7 +7,7 @@
 //! the same `plugin_params` import name. Keep these values, and the enum
 //! vocabulary, in sync with `plugin.labelle`.
 
-pub const Source = enum { auto, none, evdev };
+pub const Source = enum { auto, none, evdev, xinput };
 pub const source: Source = .auto;
 pub const hidapi: bool = false;
 pub const max_players: i64 = 8;

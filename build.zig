@@ -12,8 +12,10 @@ const std = @import("std");
 ///   zig build test             run every unit test on the host
 ///   zig build check -Dtarget=… compile the tests and the probe for another
 ///                              target (no run)
-///   zig build probe            install zig-out/bin/evdev-probe, the Linux
-///                              runtime probe (tools/run_detection_check.sh)
+///   zig build probe            install zig-out/bin/evdev-probe, the runtime
+///                              probe: Linux uinput check
+///                              (tools/run_detection_check.sh), and on
+///                              Windows the XInput source
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -88,7 +90,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
 
-    // Linux runtime probe: the plugin's public API against uinput pads.
+    // Runtime probe: the plugin's public API against uinput pads on Linux,
+    // and against real or virtual XInput pads on Windows.
     const probe = b.addExecutable(.{
         .name = "evdev-probe",
         .root_module = b.createModule(.{
@@ -100,7 +103,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const probe_step = b.step("probe", "Install the Linux evdev runtime probe (tools/run_detection_check.sh)");
+    const probe_step = b.step("probe", "Install the runtime probe (Linux uinput check, Windows XInput)");
     probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 
     const check_step = b.step("check", "Compile the tests and the probe for -Dtarget without running them");

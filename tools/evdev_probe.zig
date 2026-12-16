@@ -1,4 +1,5 @@
-//! Linux evdev/udev gamepad probe for the uinput runtime check.
+//! Gamepad runtime probe: the Linux uinput runtime check, and on Windows a
+//! manual check of the XInput source against real or virtual pads.
 //!
 //! Adapted from labelle-core `src/evdev_probe_main.zig` (labelle-core#33).
 //! The core probe called the source directly; this one goes through the
@@ -18,7 +19,8 @@
 //! STATE button lines are press edges; axis lines print when a value moves by
 //! more than 0.5 from the last printed value. Driven by
 //! `tools/uinput_feeder.py` and asserted by `tools/run_detection_check.sh`.
-//! Works on any Linux with `/dev/uinput`, including stock WSL2.
+//! Works on any Linux with `/dev/uinput`, including stock WSL2. On Windows
+//! the same binary watches the XInput source (`SOURCE xinput`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,12 +30,20 @@ const RUN_NS: u64 = 16 * std.time.ns_per_s;
 const POLL_NS: u64 = 50 * std.time.ns_per_ms;
 const MAX_SLOTS: u32 = 8;
 
-/// Plain nanosleep via the Linux syscall layer (no `Io` here). No-op on
-/// other hosts, where the probe has nothing to watch anyway.
+const win = struct {
+    extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+    extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) i32;
+    extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;
+};
+
+/// Plain sleep with no `Io`: nanosleep on Linux, `Sleep` on Windows. No-op
+/// on other hosts, where the probe has nothing to watch anyway.
 fn sleepPoll() void {
     if (comptime builtin.target.os.tag == .linux) {
         const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = POLL_NS };
         _ = std.os.linux.nanosleep(&ts, null);
+    } else if (comptime builtin.target.os.tag == .windows) {
+        win.Sleep(@intCast(POLL_NS / std.time.ns_per_ms));
     }
 }
 
@@ -42,6 +52,12 @@ fn nowNs() u64 {
         var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    } else if (comptime builtin.target.os.tag == .windows) {
+        var count: i64 = 0;
+        var freq: i64 = 1;
+        _ = win.QueryPerformanceCounter(&count);
+        _ = win.QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, count) * std.time.ns_per_s, freq));
     }
     return 0;
 }

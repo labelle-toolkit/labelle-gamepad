@@ -4,15 +4,16 @@
 //! API. Exactly one source is compiled into a game, chosen at comptime from
 //! the build target and the project's `.source` param:
 //!
-//! | `.source` | Linux (not Android) | everything else  |
-//! |-----------|---------------------|------------------|
-//! | `.auto`   | evdev               | null (*)         |
-//! | `.evdev`  | evdev               | compile error    |
-//! | `.none`   | null                | null             |
+//! | `.source` | Linux (not Android) | Windows       | everything else |
+//! |-----------|---------------------|---------------|-----------------|
+//! | `.auto`   | evdev               | xinput        | null (*)        |
+//! | `.evdev`  | evdev               | compile error | compile error   |
+//! | `.xinput` | compile error       | xinput        | compile error   |
+//! | `.none`   | null                | null          | null            |
 //!
 //! (*) Native sources land one ticket at a time (Epic
 //! labelle-toolkit/labelle-gamepad#1): Android (#4), Apple GameController
-//! (#5), SDL2 via dlopen (#6), Windows XInput (#7), web (#8). Until a
+//! (#5), SDL2 via dlopen (#6), web (#8). Until a
 //! target's source ships, `.auto` picks the null source. Android reports
 //! `os == .linux` but gets its own source (#4), never evdev.
 //!
@@ -75,7 +76,12 @@ pub fn select(comptime os: std.Target.Os.Tag, comptime abi: std.Target.Abi, comp
     if (std.mem.eql(u8, request, "none")) return @import("sources/null.zig");
     if (std.mem.eql(u8, request, "auto")) {
         if (desktop_linux) return @import("sources/linux.zig").Source;
+        if (os == .windows) return @import("sources/xinput.zig");
         return @import("sources/null.zig");
+    }
+    if (std.mem.eql(u8, request, "xinput")) {
+        if (os != .windows) @compileError("labelle-gamepad: `.source = .xinput` is Windows-only; use `.auto`");
+        return @import("sources/xinput.zig");
     }
     if (std.mem.eql(u8, request, "evdev")) {
         if (!desktop_linux) @compileError("labelle-gamepad: `.source = .evdev` is Linux-only; use `.auto`");
@@ -93,6 +99,7 @@ comptime {
 
 const null_source = @import("sources/null.zig");
 const linux_source = @import("sources/linux.zig").Source;
+const xinput_source = @import("sources/xinput.zig");
 
 test "select: .none is the null source on every target" {
     try std.testing.expect(select(.linux, .gnu, "none") == null_source);
@@ -108,8 +115,14 @@ test "select: .auto and .evdev pick evdev on desktop Linux, never on Android" {
     try std.testing.expect(select(.linux, .android, "auto") != linux_source);
 }
 
+test "select: .auto and .xinput pick xinput on Windows" {
+    try std.testing.expect(select(.windows, .gnu, "auto") == xinput_source);
+    try std.testing.expect(select(.windows, .msvc, "auto") == xinput_source);
+    try std.testing.expect(select(.windows, .gnu, "xinput") == xinput_source);
+    try std.testing.expect(select(.linux, .gnu, "auto") != xinput_source);
+}
+
 test "select: .auto falls back to the null source where no native source exists" {
-    try std.testing.expect(select(.windows, .gnu, "auto") == null_source);
     try std.testing.expect(select(.macos, .none, "auto") == null_source);
     try std.testing.expect(select(.linux, .android, "auto") == null_source);
     try std.testing.expect(select(.emscripten, .none, "auto") == null_source);
@@ -128,6 +141,11 @@ test "the null source satisfies the contract and reads idle" {
     try std.testing.expect(!null_source.isButtonDown(0, 7));
     try std.testing.expect(!null_source.isButtonPressed(0, 7));
     try std.testing.expectEqual(@as(f32, 0), null_source.axisValue(0, 0));
+}
+
+test "the xinput source satisfies the contract on every host" {
+    comptime assertContract(xinput_source);
+    try std.testing.expectEqualStrings("xinput", xinput_source.name);
 }
 
 test "the evdev source satisfies the contract on every host" {
