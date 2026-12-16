@@ -15,11 +15,11 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 | Windows | XInput (`xinput1_4.dll`, loaded at runtime): Xbox-class pads, up to 4 | this repo, see [Windows](#windows) |
 | macOS (11+) | GameController.framework (loaded at runtime): Xbox, PlayStation, Switch Pro and MFi pads, up to 8 | this repo, see [Apple](#apple-macos-ios-tvos) |
 | iOS, tvOS | same GameController source, plus the Siri Remote as `.dpad_remote` | this repo, compile-checked in CI |
+| Windows, Linux, macOS (opt-in) | SDL2 GameController (loaded at runtime): PlayStation, Switch and anything SDL maps, up to 8 | this repo, see [SDL2](#sdl2-opt-in) |
 | everything else | null source (no controllers) | native sources below |
 
 > Native sources land one at a time:
-> Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4)),
-> SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6))
+> Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4))
 > and web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
 > Until a target's source ships, that target uses the null source: the game
 > builds and runs and sees no controller.
@@ -46,8 +46,8 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, GameController on macOS, iOS and tvOS, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.xinput` the Windows one and `.apple_gc` the Apple one; each is a compile error on other targets. |
-| `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Only the SDL2 source (#6) reads it. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, GameController on macOS, iOS and tvOS, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.xinput` the Windows one and `.apple_gc` the Apple one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
+| `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Off by default: on connect, its device init can block for seconds. Only the SDL2 source reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
 The assembler validates `.params` against `.params_schema` in
@@ -149,8 +149,38 @@ Bluetooth or the wireless adapter) in XInput's four slots, 0 to 3. XInput
 has no hotplug events, so the source polls: connected slots every frame,
 empty slots once a second. It gives no device name, so every pad reports
 as "XInput controller", type `.xbox`, with no `guid`. The Guide button is
-not readable. PlayStation and Switch pads need the SDL2 source
-([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)).
+not readable. PlayStation and Switch pads need the [SDL2 source](#sdl2-opt-in).
+
+## SDL2 (opt-in)
+
+`.params = .{ .source = .sdl2 }` reads controllers through SDL2's
+GameController API, on Windows, desktop Linux and macOS. It is how a
+Windows game sees PlayStation and Switch pads.
+
+- **No build dependency.** SDL2 (2.0.6 or newer) is loaded at runtime; the
+  game ships it: `SDL2.dll` next to the executable (or in System32; the
+  current directory is never searched), `libSDL2-2.0.so.0` on Linux, and
+  on macOS `SDL2.framework` in the app bundle's `Contents/Frameworks` or
+  `libSDL2-2.0.0.dylib` next to the executable (then `/Library/Frameworks`
+  and Homebrew's `/opt/homebrew/lib` and `/usr/local/lib`; never the
+  current directory). Without it the source
+  logs one warning and sees no controller.
+- **Event-free.** It never calls `SDL_PollEvent`, so it can run next to the
+  SDL render backend, which owns SDL's event loop. This only holds when the
+  backend uses the same dynamically loaded SDL2; a statically linked SDL is
+  a second, separate SDL instance. It detects hotplug by diffing SDL's
+  joystick list every frame.
+- **On Windows without an SDL window**, it turns off SDL's RawInput driver,
+  which is fed by window messages nobody pumps here; SDL then reads Xbox
+  pads through XInput.
+- Names, type hints and SDL's joystick GUID come from SDL. The bottom face
+  button is `right_face_down` on every pad, whatever is printed on it.
+- `.hidapi = true` turns on SDL's HIDAPI drivers (raw-HID Switch and
+  PlayStation decoding). It is off by default because device init can
+  block for seconds on connect.
+- Opening a controller can stall one frame: on Windows, connecting a
+  DirectInput pad (a DualShock 4) took up to ~0.3 s while SDL re-enumerated
+  devices. Steady-state frames cost about 0.3 ms.
 
 ## Apple (macOS, iOS, tvOS)
 
@@ -185,6 +215,8 @@ zig build check -Dtarget=x86_64-windows # compile the tests and probe for anothe
 sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
 zig build probe && zig-out/bin/evdev-probe # Windows, macOS: watch XInput / GameController pads for 16 s
 python tools/xinput_feeder.py           # Windows: virtual pads for the probe (ViGEmBus + vgamepad)
+zig build probe -Dprobe-source=sdl2     # the probe on the SDL2 source (put SDL2.dll in zig-out/bin)
+python tools/xinput_feeder.py --ds4     # pad B as a DualShock 4, for the SDL2 source
 ```
 
 CI runs the tests on Linux, macOS and Windows, the compile check for Linux
