@@ -1,0 +1,220 @@
+//! The per-frame driver: source → events → ControllerManager → events.
+//!
+//! One `pump(game)` per frame:
+//!   1. drains the source's hotplug edges and emits `gamepad.connected` /
+//!      `gamepad.disconnected` (the payloads of today's
+//!      `engine__gamepad_connected` / `engine__gamepad_disconnected`),
+//!   2. feeds the same edges to the ControllerManager,
+//!   3. calls `Source.update()` so button/axis state and the
+//!      `isButtonPressed` edges are fresh for this frame,
+//!   4. advances the manager's debounce clock and emits its player-level
+//!      events (`gamepad.controller_available`, `gamepad.player_joined`, …),
+//!      applying the opt-in auto-pause.
+//!
+//! The driver is generic over the source and the manager so the tests can
+//! run it with a scripted source and a fake game. The `game` argument is
+//! duck-typed: it is a pointer to anything with
+//! `emitEngineEvent(comptime tag, payload)` (the engine's generic, comptime-
+//! gated event emit; it folds away when no flow listens to `tag`). The
+//! optional `setPaused(bool)` and `elapsedSeconds() f64` are used when
+//! present. Nothing here imports labelle-engine.
+//!
+//! ## When it runs
+//!
+//! Input must keep flowing while the game is paused (pause menus, and the
+//! auto-pause that lifts on reconnect). The engine's always-run plugin
+//! phase, `Systems.frameBegin`, is not released yet
+//! (labelle-toolkit/labelle-engine#957). Until it is, the plugin bridges
+//! with the hooks that exist today. The generated loop runs, per frame,
+//! `Systems.tick` (only while not paused), then `g.tick`, then the render
+//! pass with `Systems.renderMeshes` (paused or not). So `bridgeTick` always
+//! pumps and marks the frame, and `bridgeRender` pumps only when no tick ran
+//! this frame, i.e. while paused. The source is pumped once per frame. The
+//! first `frameBegin` call switches the bridge off for good.
+//!
+//! TODO(labelle-toolkit/labelle-engine#957): once every supported engine
+//! calls `Systems.frameBegin`, drop the `tick`/`renderMeshes` bridge.
+
+const std = @import("std");
+const types = @import("types.zig");
+const cm = @import("controller_manager.zig");
+
+/// Hotplug edges drained per `pollEvents` call. The driver keeps draining
+/// while a call fills the buffer, up to `max_drain_rounds` calls a frame.
+pub const drain_capacity = 16;
+pub const max_drain_rounds = 4;
+
+pub fn Driver(comptime Source: type, comptime Manager: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const SourceType = Source;
+        pub const ManagerType = Manager;
+
+        manager: Manager = Manager.init(.{}),
+        /// Opt-in: a real `player_controller_lost` pauses the game, and it
+        /// resumes once every player has a controller again. Off by default.
+        auto_pause_on_lost: bool = false,
+        source_ready: bool = false,
+        /// Set by the first `frameBegin`; turns the tick/renderMeshes bridge off.
+        frame_begin_seen: bool = false,
+        /// `bridgeTick` pumped this frame; `bridgeRender` clears it.
+        ticked_this_frame: bool = false,
+        /// Fallback clock for games without `elapsedSeconds()`.
+        fallback_clock: f64 = 0,
+
+        pub fn init(self: *Self) void {
+            if (self.source_ready) return;
+            Source.init();
+            self.source_ready = true;
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.source_ready) Source.deinit();
+            self.* = .{};
+        }
+
+        /// The engine's always-run phase (labelle-engine#957). Once seen,
+        /// it is the only pump.
+        pub fn frameBegin(self: *Self, game: anytype, dt: f32) void {
+            self.frame_begin_seen = true;
+            self.pump(game, dt);
+        }
+
+        /// Bridge pump from `Systems.tick` (active frames only). Pumps, and
+        /// tells `bridgeRender` that this frame is done.
+        pub fn bridgeTick(self: *Self, game: anytype, dt: f32) void {
+            if (self.frame_begin_seen) return;
+            self.ticked_this_frame = true;
+            self.pump(game, dt);
+        }
+
+        /// Bridge pump from `Systems.renderMeshes` (every rendered frame).
+        /// Pumps only when `bridgeTick` did not run this frame (the game is
+        /// paused), so a paused game still sees reconnects.
+        pub fn bridgeRender(self: *Self, game: anytype) void {
+            if (self.frame_begin_seen) return;
+            if (self.ticked_this_frame) {
+                self.ticked_this_frame = false;
+                return;
+            }
+            self.pump(game, 0);
+        }
+
+        /// One full frame of work. See the module doc.
+        pub fn pump(self: *Self, game: anytype, dt: f32) void {
+            self.init();
+
+            var buf: [drain_capacity]types.GamepadEvent = undefined;
+            var round: usize = 0;
+            while (round < max_drain_rounds) : (round += 1) {
+                const n = Source.pollEvents(&buf);
+                for (buf[0..n]) |ev| self.handleHotplug(game, ev);
+                if (n < buf.len) break;
+            }
+
+            Source.update();
+
+            self.manager.advance(self.now(game, dt));
+            self.drainManager(game);
+        }
+
+        fn handleHotplug(self: *Self, game: anytype, ev: types.GamepadEvent) void {
+            switch (ev.kind) {
+                .connected => {
+                    emit(game, "gamepad__connected", .{
+                        .id = ev.slot,
+                        .name = ev.name,
+                        .name_len = ev.name_len,
+                        .guid = ev.guid,
+                        .source_class = ev.source_class,
+                        .type_hint = ev.type_hint,
+                    });
+                    self.manager.onConnected(ev);
+                },
+                .disconnected => {
+                    emit(game, "gamepad__disconnected", .{ .id = ev.slot });
+                    self.manager.onDisconnected(ev.slot);
+                },
+            }
+        }
+
+        /// Pull the manager's pending player-level events and emit each one,
+        /// applying the opt-in auto-pause. Called every pump, so events from
+        /// `players.assign` and friends go out on the next frame.
+        pub fn drainManager(self: *Self, game: anytype) void {
+            var evbuf: [Manager.event_capacity]cm.ManagerEvent = undefined;
+            const m = self.manager.drainEvents(&evbuf);
+            for (evbuf[0..m]) |mev| {
+                switch (mev) {
+                    .controller_available => |c| emit(game, "gamepad__controller_available", .{
+                        .controller_id = c.controller_id,
+                        .name = c.name,
+                        .name_len = c.name_len,
+                        .guid = c.guid,
+                        .source_class = c.source_class,
+                        .type_hint = c.type_hint,
+                    }),
+                    .controller_removed => |c| emit(game, "gamepad__controller_removed", .{
+                        .controller_id = c.controller_id,
+                    }),
+                    .player_joined => |p| emit(game, "gamepad__player_joined", .{
+                        .player = p.player,
+                        .controller_id = p.controller_id,
+                    }),
+                    .player_controller_lost => |p| {
+                        emit(game, "gamepad__player_controller_lost", .{ .player = p.player });
+                        if (self.auto_pause_on_lost) setPaused(game, true);
+                    },
+                    .player_controller_restored => |p| {
+                        emit(game, "gamepad__player_controller_restored", .{
+                            .player = p.player,
+                            .controller_id = p.controller_id,
+                        });
+                        // Resume only once NO player is still waiting: with
+                        // several lost pads the game stays paused until the
+                        // last one is back.
+                        if (self.auto_pause_on_lost and !self.anyPlayerWaiting()) setPaused(game, false);
+                    },
+                }
+            }
+        }
+
+        /// `true` when any active player's controller is absent
+        /// (debouncing or lost).
+        pub fn anyPlayerWaiting(self: *const Self) bool {
+            var p: u32 = 0;
+            while (p < Manager.capacity_players) : (p += 1) {
+                if (self.manager.isPlayerWaiting(p)) return true;
+            }
+            return false;
+        }
+
+        /// The debounce clock: the game's pause-aware gameplay clock when it
+        /// has one (a debounce window then holds behind a pause menu, as in
+        /// the engine), else the sum of the `dt`s the pump was given.
+        fn now(self: *Self, game: anytype, dt: f32) f64 {
+            const G = GameType(@TypeOf(game));
+            if (comptime @hasDecl(G, "elapsedSeconds")) return game.elapsedSeconds();
+            self.fallback_clock += dt;
+            return self.fallback_clock;
+        }
+    };
+}
+
+fn GameType(comptime P: type) type {
+    return switch (@typeInfo(P)) {
+        .pointer => |ptr| ptr.child,
+        else => P,
+    };
+}
+
+fn emit(game: anytype, comptime tag: []const u8, payload: anytype) void {
+    const G = GameType(@TypeOf(game));
+    if (comptime @hasDecl(G, "emitEngineEvent")) game.emitEngineEvent(tag, payload);
+}
+
+fn setPaused(game: anytype, paused: bool) void {
+    const G = GameType(@TypeOf(game));
+    if (comptime @hasDecl(G, "setPaused")) game.setPaused(paused);
+}

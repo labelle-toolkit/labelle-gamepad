@@ -1,0 +1,115 @@
+//! Source selection and the source contract.
+//!
+//! A *source* is one file under `src/sources/` that talks to one platform
+//! API. Exactly one source is compiled into a game, chosen at comptime from
+//! the build target and the project's `.source` param:
+//!
+//! | `.source` | Linux      | everything else |
+//! |-----------|------------|-----------------|
+//! | `.auto`   | null (*)   | null (*)        |
+//! | `.none`   | null       | null            |
+//!
+//! (*) Native sources land one ticket at a time (Epic
+//! labelle-toolkit/labelle-gamepad#1): Linux evdev (#3), Android (#4),
+//! Apple GameController (#5), SDL2 via dlopen (#6), Windows XInput (#7),
+//! web (#8). Until a target's source ships, `.auto` picks the null source.
+//!
+//! ## The contract
+//!
+//! A source is a namespace (a file) with these declarations. All run on
+//! the game thread; none may block.
+//!
+//! ```zig
+//! pub const name: []const u8;                // shown by describe()/logs
+//! pub fn init() void;                        // idempotent; failures degrade to "no pads"
+//! pub fn deinit() void;
+//! pub fn pollEvents(out: []GamepadEvent) usize;     // drain hotplug edges
+//! pub fn describe(out: []GamepadDescription) usize; // diagnostic snapshot
+//! pub fn update() void;                      // once per frame: rotate + sample state
+//! pub fn isAvailable(slot: u32) bool;
+//! pub fn isButtonDown(slot: u32, button: u32) bool;    // canonical codes (mapping.zig)
+//! pub fn isButtonPressed(slot: u32, button: u32) bool; // up->down edge of the last update()
+//! pub fn axisValue(slot: u32, axis: u32) f32;          // sticks [-1,1], triggers [0,1]
+//! ```
+//!
+//! `pollEvents` must uphold the edge-ack invariant documented on
+//! `types.GamepadEvent`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const params = @import("plugin_params");
+
+/// Every declaration a source must provide.
+pub const required_decls = [_][]const u8{
+    "name",
+    "init",
+    "deinit",
+    "pollEvents",
+    "describe",
+    "update",
+    "isAvailable",
+    "isButtonDown",
+    "isButtonPressed",
+    "axisValue",
+};
+
+/// Compile error unless `S` implements the whole source contract.
+pub fn assertContract(comptime S: type) void {
+    inline for (required_decls) |decl| {
+        if (!@hasDecl(S, decl))
+            @compileError("gamepad source '" ++ @typeName(S) ++ "' is missing `" ++ decl ++ "`");
+    }
+}
+
+/// The `.source` param the project asked for, as a tag name. `"auto"` when
+/// the params module does not declare it.
+pub const requested: []const u8 = if (@hasDecl(params, "source")) @tagName(params.source) else "auto";
+
+/// The source for a target (`os`, `abi`) given the requested `.source`
+/// param. Takes the two target fields rather than a whole `std.Target` so
+/// the table is unit-testable for every target from any host.
+pub fn select(comptime os: std.Target.Os.Tag, comptime abi: std.Target.Abi, comptime request: []const u8) type {
+    _ = os;
+    _ = abi;
+    if (std.mem.eql(u8, request, "none")) return @import("sources/null.zig");
+    if (std.mem.eql(u8, request, "auto")) return @import("sources/null.zig");
+    @compileError("labelle-gamepad: unknown `.source = ." ++ request ++ "`");
+}
+
+/// The source compiled into this build.
+pub const Active = select(builtin.target.os.tag, builtin.target.abi, requested);
+
+comptime {
+    assertContract(Active);
+}
+
+const null_source = @import("sources/null.zig");
+
+test "select: .none is the null source on every target" {
+    try std.testing.expect(select(.linux, .gnu, "none") == null_source);
+    try std.testing.expect(select(.windows, .gnu, "none") == null_source);
+    try std.testing.expect(select(.macos, .none, "none") == null_source);
+    try std.testing.expect(select(.linux, .android, "none") == null_source);
+}
+
+test "select: .auto falls back to the null source where no native source exists" {
+    try std.testing.expect(select(.windows, .gnu, "auto") == null_source);
+    try std.testing.expect(select(.macos, .none, "auto") == null_source);
+    try std.testing.expect(select(.linux, .android, "auto") == null_source);
+    try std.testing.expect(select(.emscripten, .none, "auto") == null_source);
+}
+
+test "the null source satisfies the contract and reads idle" {
+    comptime assertContract(null_source);
+    null_source.init();
+    defer null_source.deinit();
+    null_source.update();
+    var evs: [4]@import("types.zig").GamepadEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 0), null_source.pollEvents(&evs));
+    var descs: [4]@import("types.zig").GamepadDescription = undefined;
+    try std.testing.expectEqual(@as(usize, 0), null_source.describe(&descs));
+    try std.testing.expect(!null_source.isAvailable(0));
+    try std.testing.expect(!null_source.isButtonDown(0, 7));
+    try std.testing.expect(!null_source.isButtonPressed(0, 7));
+    try std.testing.expectEqual(@as(f32, 0), null_source.axisValue(0, 0));
+}

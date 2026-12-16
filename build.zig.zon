@@ -1,0 +1,17 @@
+.{
+    .name = .labelle_gamepad,
+    .version = "0.0.0",
+    .fingerprint = 0x9658bd9cd730ba21,
+    .minimum_zig_version = "0.17.1",
+    // No dependencies: the plugin talks to the game through `anytype`
+    // (`Systems`, `emitEngineEvent`), so it imports neither labelle-core
+    // nor labelle-engine. Platform libraries are loaded at runtime.
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "plugin.labelle",
+        "src",
+        "README.md",
+    },
+}
