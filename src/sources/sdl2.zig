@@ -242,6 +242,16 @@ const can_dlopen = switch (os) {
 
 const Library = if (is_windows) win.HMODULE else if (can_dlopen) std.DynLib else void;
 
+/// What `init` logs when SDL2 cannot be loaded (#25). A Linux build with
+/// no real dlopen (no libc, or static musl) can never load SDL2, so it says
+/// that instead of sending the user to look for a missing library, as the
+/// evdev source does for libudev.
+fn missingSdlMessage(comptime target_os: std.Target.Os.Tag, comptime dlopen: bool) []const u8 {
+    if (target_os == .linux and !dlopen)
+        return "this build cannot dlopen SDL2 (no libc, or static musl); SDL2 gamepads disabled. Build against glibc or dynamic musl.";
+    return "SDL2 not found (or too old: 2.0.6+ needed); SDL2 gamepads disabled";
+}
+
 const Loaded = struct { api: Api, lib: Library };
 
 fn resolve(lib: anytype, comptime lookup: anytype) ?Api {
@@ -331,7 +341,7 @@ pub fn init() void {
     if (sdl_api == null) {
         const loaded = loadSdl() orelse {
             if (comptime supported(os, builtin.abi))
-                std.log.scoped(.gamepad).warn("SDL2 not found (or too old: 2.0.6+ needed); SDL2 gamepads disabled", .{});
+                std.log.scoped(.gamepad).warn(comptime missingSdlMessage(os, can_dlopen), .{});
             return;
         };
         sdl_api = loaded.api;
@@ -724,6 +734,16 @@ fn btn(b: Button) u32 {
 
 fn ax(a: Axis) u32 {
     return mapping.axisCode(a);
+}
+
+test "sdl2: a Linux build that cannot dlopen says so instead of 'SDL2 not found' (#25)" {
+    const static = comptime missingSdlMessage(.linux, false);
+    try testing.expect(std.mem.indexOf(u8, static, "cannot dlopen SDL2") != null);
+    try testing.expect(std.mem.indexOf(u8, static, "not found") == null);
+    const dynamic = comptime missingSdlMessage(.linux, true);
+    try testing.expect(std.mem.startsWith(u8, dynamic, "SDL2 not found"));
+    try testing.expect(std.mem.startsWith(u8, comptime missingSdlMessage(.windows, false), "SDL2 not found"));
+    try testing.expect(std.mem.startsWith(u8, comptime missingSdlMessage(.macos, true), "SDL2 not found"));
 }
 
 test "sdl2: supported only on desktop targets" {
