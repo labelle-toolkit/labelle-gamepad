@@ -261,14 +261,15 @@ pub const Systems = struct {
     }
 
     /// TODO(labelle-toolkit/labelle-engine#957): bridge until `frameBegin`
-    /// ships. Runs on active (unpaused) frames.
+    /// ships. The generated loop calls it when `dt * time_scale > 0`; the
+    /// paused flag does not stop it.
     pub fn tick(game: anytype, dt: f32) void {
         state.bridgeTick(game, dt);
     }
 
     /// TODO(labelle-toolkit/labelle-engine#957): bridge until `frameBegin`
-    /// ships. Runs every rendered frame, so input and reconnects still
-    /// flow while the game is paused. Draws nothing.
+    /// ships. Runs every rendered frame and pumps only when `tick` did not
+    /// (time scale 0), so input and hotplug never stop. Draws nothing.
     pub fn renderMeshes(game: anytype) void {
         state.bridgeRender(game);
     }

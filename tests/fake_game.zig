@@ -21,7 +21,7 @@ pub const GameEvents = union(enum) {
 };
 
 pub const FakeGame = struct {
-    events: [64]GameEvents = undefined,
+    events: [256]GameEvents = undefined,
     len: usize = 0,
     paused: bool = false,
     clock: f64 = 0,
@@ -46,6 +46,10 @@ pub const FakeGame = struct {
 
     pub fn setPaused(self: *FakeGame, paused: bool) void {
         self.paused = paused;
+    }
+
+    pub fn isPaused(self: *const FakeGame) bool {
+        return self.paused;
     }
 
     pub fn elapsedSeconds(self: *const FakeGame) f64 {
@@ -80,7 +84,7 @@ pub const ScriptedSource = struct {
     pub const name = "scripted";
     pub const SLOTS = 8;
 
-    var queue: [32]gamepad.GamepadEvent = undefined;
+    var queue: [128]gamepad.GamepadEvent = undefined;
     var queued: usize = 0;
     var present: [SLOTS]bool = @splat(false);
     var held: [SLOTS][gamepad.mapping.MAX_CANONICAL_BUTTON + 1]bool = @splat(@splat(false));

@@ -160,6 +160,10 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             /// Clock time the controller vacated (disconnect). Drives the
             /// no-guid resume heuristic (most-recently-vacated wins).
             vacated_at: f64 = 0,
+            /// Disconnect order (`vacate_counter` at disconnect). Breaks ties
+            /// between bindings vacated at the same clock value, so the
+            /// no-guid heuristic still picks the most recent one.
+            vacated_seq: u64 = 0,
             /// Identity snapshot captured at assign time, so a player whose
             /// controller is released (via `unassign`, or replaced) can
             /// return the *right* `ControllerInfo` (name/guid/class) to the
@@ -191,6 +195,9 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
         /// feed call.
         last_now: f64 = 0,
 
+        /// Monotonic disconnect counter feeding `Binding.vacated_seq`.
+        vacate_counter: u64 = 0,
+
         // ── Construction ──────────────────────────────────────────────
 
         pub fn init(config: Config) Self {
@@ -208,9 +215,12 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             // 1. Same-guid resume: a controller the game previously assigned
             //    came back. Rebind to its player regardless of slot churn
             //    (Linux returns a different `js*` on replug).
+            //    Only a WAITING binding (debouncing or lost) can be restored:
+            //    two pads of the same model can share a guid, and a second
+            //    one must not steal a player whose pad is still connected.
             if (ev.guid) |g| {
-                if (self.findPlayerByGuid(g)) |player| {
-                    self.restoreBinding(player, ev.slot);
+                if (self.findWaitingPlayerByGuid(g)) |player| {
+                    self.restoreBinding(player, ControllerInfo.fromEvent(ev));
                     return;
                 }
             }
@@ -221,9 +231,11 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             //    Multi-pad ambiguity: with two pads down, the first replug
             //    grabs the more-recently-vacated player — documented and
             //    accepted (a source with no stable key gives us nothing better).
+            //    Only players bound WITHOUT a guid are candidates: a player
+            //    waiting for a known guid keeps waiting for that controller.
             if (ev.guid == null) {
                 if (self.mostRecentlyVacated()) |player| {
-                    self.restoreBinding(player, ev.slot);
+                    self.restoreBinding(player, ControllerInfo.fromEvent(ev));
                     return;
                 }
             }
@@ -242,6 +254,8 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
                 const b = &self.bindings[player];
                 b.controller_id = NO_CONTROLLER;
                 b.vacated_at = self.last_now;
+                self.vacate_counter += 1;
+                b.vacated_seq = self.vacate_counter;
                 if (self.config.debounce_lost_seconds <= 0) {
                     // No grace window — report lost right away.
                     b.lost = true;
@@ -259,6 +273,16 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             if (self.removeFromPool(slot)) {
                 self.push(.{ .controller_removed = .{ .controller_id = slot } });
             }
+        }
+
+        /// Set the clock without expiring anything. A host calls this with
+        /// the current frame's time BEFORE feeding that frame's hotplug
+        /// events, so a disconnect is stamped with the time it was seen
+        /// (not the previous frame's), and then calls `advance`. Without
+        /// it, a frame hitch longer than the debounce window would turn a
+        /// fresh disconnect into an immediate `player_controller_lost`.
+        pub fn setNow(self: *Self, now: f64) void {
+            self.last_now = now;
         }
 
         /// Advance the debounce clock to `now` (gameplay seconds). Any
@@ -477,9 +501,11 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             return null;
         }
 
-        fn findPlayerByGuid(self: *const Self, guid: [16]u8) ?u32 {
+        /// The waiting (debouncing or lost) player bound to `guid`, if any.
+        fn findWaitingPlayerByGuid(self: *const Self, guid: [16]u8) ?u32 {
             for (self.bindings, 0..) |b, i| {
                 if (!b.active) continue;
+                if (!(b.debouncing or b.lost)) continue;
                 if (b.guid) |bg| {
                     if (std.mem.eql(u8, &bg, &guid)) return @intCast(i);
                 }
@@ -493,11 +519,16 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
         fn mostRecentlyVacated(self: *const Self) ?u32 {
             var best: ?u32 = null;
             var best_t: f64 = -std.math.inf(f64);
+            var best_seq: u64 = 0;
             for (self.bindings, 0..) |b, i| {
                 if (!b.active) continue;
                 if (!(b.debouncing or b.lost)) continue;
-                if (b.vacated_at >= best_t) {
+                if (b.guid != null) continue; // reserved for its own guid
+                const newer = b.vacated_at > best_t or
+                    (b.vacated_at == best_t and b.vacated_seq > best_seq);
+                if (best == null or newer) {
                     best_t = b.vacated_at;
+                    best_seq = b.vacated_seq;
                     best = @intCast(i);
                 }
             }
@@ -508,7 +539,8 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
         /// heuristic). Cancels any debounce; fires `player_controller_restored`
         /// only when the player had visibly lost its controller (so a
         /// within-window blip stays silent — no churn).
-        fn restoreBinding(self: *Self, player: u32, controller: u32) void {
+        fn restoreBinding(self: *Self, player: u32, info: ControllerInfo) void {
+            const controller = info.controller_id;
             const b = &self.bindings[player];
             const was_visibly_lost = b.lost;
             const was_debouncing = b.debouncing;
@@ -516,8 +548,12 @@ pub fn ControllerManager(comptime max_controllers: usize, comptime max_players: 
             b.debouncing = false;
             b.lost = false;
             b.lost_deadline = 0;
-            // Refresh the live controller id on the bound info too.
-            b.bound_info.controller_id = controller;
+            // Refresh the whole snapshot: with the no-guid heuristic the
+            // returning controller may be a different model, and `unassign`
+            // must pool it under its own name / type_hint. The guid follows
+            // the controller that now backs the player.
+            b.bound_info = info;
+            b.guid = info.guid;
             // Emit `restored` whenever the binding had actually vacated —
             // both the visibly-lost case AND a within-window debounce
             // reconnect surface as restored so the game can clear a prompt.

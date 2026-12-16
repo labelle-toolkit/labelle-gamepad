@@ -318,3 +318,78 @@ test "joinOnButton binds one pooled controller to the next free slot" {
     try testing.expectEqual(@as(u32, 1), m.playerFor(1));
     try testing.expectEqual(@as(?u32, null), m.joinOnButton(99)); // not available
 }
+
+// ── Review fixes (labelle-gamepad#9) ────────────────────────────────────────
+
+test "a second pad with the same guid does not steal a live player; it pools" {
+    var m = Manager.init(.{});
+    m.onConnected(connectedGuid(0, "Pad", G1));
+    _ = drain(&m);
+    try m.assign(0, 0);
+    _ = drain(&m);
+
+    // Same model, same guid, on another slot, while slot 0 is still live.
+    m.onConnected(connectedGuid(1, "Pad", G1));
+    const c = drain(&m);
+    try testing.expectEqual(@as(usize, 0), c.restored);
+    try testing.expectEqual(@as(usize, 1), c.available);
+    try testing.expectEqual(@as(u32, 0), m.controllerFor(0));
+    try testing.expect(m.isAvailable(1));
+    try m.assign(1, 1);
+    try testing.expectEqual(@as(u32, 1), m.controllerFor(1));
+}
+
+test "a no-guid pad does not take a player that waits for a known guid" {
+    var m = Manager.init(.{ .debounce_lost_seconds = 0 });
+    m.onConnected(connectedGuid(0, "Pad", G1));
+    _ = drain(&m);
+    try m.assign(0, 0);
+    m.onDisconnected(0);
+    _ = drain(&m);
+
+    m.onConnected(GamepadEvent.connected(3, "Other"));
+    const c = drain(&m);
+    try testing.expectEqual(@as(usize, 0), c.restored);
+    try testing.expectEqual(@as(usize, 1), c.available);
+    try testing.expect(m.isPlayerWaiting(0));
+}
+
+test "equal vacate times: disconnect order picks the most recent player" {
+    var m = Manager.init(.{ .debounce_lost_seconds = 0.2 });
+    m.onConnected(GamepadEvent.connected(0, "P0"));
+    m.onConnected(GamepadEvent.connected(1, "P1"));
+    try m.assign(0, 0);
+    try m.assign(1, 1);
+    _ = drain(&m);
+
+    // Player 1 then player 0 drop between the same two clock ticks.
+    m.advance(0.5);
+    m.onDisconnected(1);
+    m.onDisconnected(0);
+    m.onConnected(GamepadEvent.connected(4, "new"));
+    const c = drain(&m);
+    try testing.expectEqual(@as(u32, 0), c.last_restored_player);
+}
+
+test "a heuristic restore refreshes the whole controller snapshot" {
+    var m = Manager.init(.{ .debounce_lost_seconds = 0 });
+    var xbox = GamepadEvent.connected(0, "Xbox Wireless Controller");
+    xbox.type_hint = .xbox;
+    m.onConnected(xbox);
+    try m.assign(0, 0);
+    m.onDisconnected(0);
+    _ = drain(&m);
+
+    var ps = GamepadEvent.connected(2, "DualSense Wireless Controller");
+    ps.type_hint = .playstation;
+    m.onConnected(ps);
+    try testing.expectEqual(@as(u32, 2), m.controllerFor(0));
+    _ = drain(&m);
+
+    m.unassign(0);
+    var pool: [4]gamepad.ControllerInfo = undefined;
+    try testing.expectEqual(@as(usize, 1), m.availableControllers(&pool));
+    try testing.expectEqual(@as(u32, 2), pool[0].controller_id);
+    try testing.expectEqualStrings("DualSense Wireless Controller", pool[0].nameSlice());
+    try testing.expectEqual(gamepad.TypeHint.playstation, pool[0].type_hint);
+}
