@@ -12,13 +12,13 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 | Target | Source | Status |
 |--------|--------|--------|
 | Linux (desktop) | evdev + libudev (`dlopen`), no SDL2 | this repo, see [docs/gamepad-linux.md](docs/gamepad-linux.md) |
+| Windows | XInput (`xinput1_4.dll`, loaded at runtime): Xbox-class pads, up to 4 | this repo, see [Windows](#windows) |
 | everything else | null source (no controllers) | native sources below |
 
 > Native sources land one at a time:
 > Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4)),
 > Apple GameController ([#5](https://github.com/labelle-toolkit/labelle-gamepad/issues/5)),
-> SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)),
-> Windows XInput ([#7](https://github.com/labelle-toolkit/labelle-gamepad/issues/7))
+> SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6))
 > and web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
 > Until a target's source ships, that target uses the null source: the game
 > builds and runs and sees no controller.
@@ -45,7 +45,7 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source and is a compile error on other targets. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source and `.xinput` the Windows one; each is a compile error on other targets. |
 | `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Only the SDL2 source (#6) reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
@@ -139,6 +139,18 @@ or join the `input` group. A pad the game can see but not open still fires
 `.permission_denied`. Details, Flatpak and troubleshooting:
 [docs/gamepad-linux.md](docs/gamepad-linux.md).
 
+## Windows
+
+The XInput source needs no build dependency: it loads `xinput1_4.dll`
+(else `xinput1_3.dll`, else `xinput9_1_0.dll`) from System32 at runtime.
+It sees Xbox-protocol pads (Xbox 360, Xbox One and Series over USB,
+Bluetooth or the wireless adapter) in XInput's four slots, 0 to 3. XInput
+has no hotplug events, so the source polls: connected slots every frame,
+empty slots once a second. It gives no device name, so every pad reports
+as "XInput controller", type `.xbox`, with no `guid`. The Guide button is
+not readable. PlayStation and Switch pads need the SDL2 source
+([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)).
+
 ## Develop
 
 Zig 0.17.1.
@@ -147,6 +159,8 @@ Zig 0.17.1.
 zig build test --summary all            # unit + API tests on the host
 zig build check -Dtarget=x86_64-windows # compile the tests and probe for another target
 sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
+zig build probe && zig-out/bin/evdev-probe # Windows: watch XInput pads for 16 s
+python tools/xinput_feeder.py           # Windows: virtual pads for the probe (ViGEmBus + vgamepad)
 ```
 
 CI runs the tests on Linux, macOS and Windows, the compile check for Linux
