@@ -1,0 +1,31 @@
+// labelle-gamepad plugin manifest. Read by the assembler when a game lists
+// this plugin in project.labelle:
+//
+//     .plugins = .{
+//         .{ .name = "gamepad", .repo = "github.com/labelle-toolkit/labelle-gamepad",
+//            .version = "0.1.0", .params = .{ .max_players = 4 } },
+//     },
+//
+// The plugin name must be "gamepad": the generated build.zig looks up the
+// module `labelle_gamepad`, and flows see the events as `gamepad.<event>`.
+//
+// `.params_schema` is what the project's `.params` is validated against; the
+// resolved values reach the code as `@import("plugin_params")`. Keep it in
+// sync with src/default_params.zig.
+.{
+    .name = "gamepad",
+    .manifest_version = 1,
+    .convention_dirs = .{},
+    .params_schema = .{
+        // Which platform source to compile in. `.auto` picks the native
+        // source for the target (the null source where none exists yet);
+        // `.none` compiles the null source everywhere. More sources join
+        // this list as they ship (Epic labelle-toolkit/labelle-gamepad#1).
+        .{ .name = "source", .type = .@"enum", .values = .{ "auto", "none" }, .default = "auto" },
+        // SDL2 HIDAPI drivers (PlayStation / Switch pads). Only the SDL2
+        // source reads it (labelle-toolkit/labelle-gamepad#6).
+        .{ .name = "hidapi", .type = .bool, .default = false },
+        // Player slots in the ControllerManager, 1..64.
+        .{ .name = "max_players", .type = .i64, .default = 8 },
+    },
+}
