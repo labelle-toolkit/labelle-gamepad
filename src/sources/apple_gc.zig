@@ -225,14 +225,16 @@ fn classify(profile: Profile) SourceClass {
     };
 }
 
-/// Vendor family from `productCategory`, then `vendorName`. A gamepad that
-/// matches no family is `.generic`; a remote or an unnamed device that
-/// matches none is `.unknown`.
+/// Vendor family. `productCategory` (macOS 11+, iOS 14+) is trusted when
+/// present: a non-brand category such as "MFi" or "HID" is `.generic`, so a
+/// third-party pad whose `vendorName` is just "Wireless Controller" is not
+/// taken for a PlayStation pad. `vendorName` is used only when there is no
+/// category (older OS). A remote, or a device with neither string, that
+/// matches no family is `.unknown`.
 fn typeHintFor(info: *const Info) TypeHint {
-    for ([_][]const u8{ info.categorySlice(), info.nameSlice() }) |text| {
-        const hint = mapping.typeHintFromName(text);
-        if (hint != .generic and hint != .unknown) return hint;
-    }
+    const text = if (info.category_len > 0) info.categorySlice() else info.nameSlice();
+    const hint = mapping.typeHintFromName(text);
+    if (hint != .generic and hint != .unknown) return hint;
     return if (info.profile == .extended) .generic else .unknown;
 }
 
@@ -771,6 +773,13 @@ test "apple_gc: class from the profile, type hint from category then name" {
     i.setName("Some MFi Pad");
     i.setCategory("MFi");
     try testing.expectEqual(TypeHint.generic, typeHintFor(&i));
+    // A non-brand category wins over a name that looks like PlayStation.
+    i.setName("Wireless Controller");
+    i.setCategory("MFi");
+    try testing.expectEqual(TypeHint.generic, typeHintFor(&i));
+    // With no category (before macOS 11 / iOS 14) the name decides.
+    i.setCategory("");
+    try testing.expectEqual(TypeHint.playstation, typeHintFor(&i));
     var remote: Info = .{ .profile = .micro };
     remote.setName("Remote");
     remote.setCategory("Siri Remote");
