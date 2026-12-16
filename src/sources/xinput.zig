@@ -205,6 +205,11 @@ const Pad = struct {
     connected: bool = false,
     /// What `pollEvents` last delivered for this slot (edge-ack state).
     reported: bool = false,
+    /// Live transitions not delivered yet: 0, 1 or 2 (a connect then a
+    /// disconnect, or the reverse, while `out` had no room). Always
+    /// `reported` toggled `pending` times equals `connected`; past 2 a full
+    /// cycle is folded away (2 is kept for an even count, 1 for an odd one).
+    pending: u8 = 0,
     /// Latest raw sample; zero while disconnected.
     raw: XINPUT_GAMEPAD = .{},
     /// Earliest time an empty slot is probed again.
@@ -250,38 +255,44 @@ fn refresh() void {
     for (&pads, 0..) |*p, i| {
         if (!p.connected and now < p.next_probe_ns) continue;
         var st: XINPUT_STATE = .{};
-        if (gs(@intCast(i), &st) == ERROR_SUCCESS) {
-            p.connected = true;
+        const ok = gs(@intCast(i), &st) == ERROR_SUCCESS;
+        if (ok != p.connected) {
+            p.connected = ok;
+            p.pending = if (p.pending == 2) 1 else p.pending + 1;
+        }
+        if (ok) {
             p.raw = st.Gamepad;
         } else {
-            p.connected = false;
             p.raw = .{};
             p.next_probe_ns = now + EMPTY_SLOT_PROBE_INTERVAL_NS;
         }
     }
 }
 
-/// Drain hotplug edges: one event per slot whose live state differs from
-/// what was last delivered. A slot's delivered state advances only when its
-/// event fits in `out`, so an edge that doesn't fit re-fires next call.
+/// Drain hotplug edges: every undelivered transition of every slot, in
+/// order. A slot's delivered state advances only when its event fits in
+/// `out`, so an edge that doesn't fit re-fires next call; a pad that
+/// connects and disconnects before the drain still yields both events.
 pub fn pollEvents(out: []GamepadEvent) usize {
     if (!initialized) init();
     refresh();
     var written: usize = 0;
     for (&pads, 0..) |*p, i| {
-        if (p.connected == p.reported) continue;
-        if (written == out.len) break;
-        const slot: u32 = @intCast(i);
-        if (p.connected) {
-            var ev = GamepadEvent.connected(slot, PAD_NAME);
-            ev.source_class = .gamepad;
-            ev.type_hint = .xbox;
-            out[written] = ev;
-        } else {
-            out[written] = GamepadEvent.disconnected(slot);
+        while (p.pending > 0) : (p.pending -= 1) {
+            if (written == out.len) return written;
+            const slot: u32 = @intCast(i);
+            const connecting = !p.reported;
+            if (connecting) {
+                var ev = GamepadEvent.connected(slot, PAD_NAME);
+                ev.source_class = .gamepad;
+                ev.type_hint = .xbox;
+                out[written] = ev;
+            } else {
+                out[written] = GamepadEvent.disconnected(slot);
+            }
+            written += 1;
+            p.reported = connecting;
         }
-        written += 1;
-        p.reported = p.connected;
     }
     return written;
 }
@@ -310,38 +321,48 @@ pub fn describe(out: []GamepadDescription) usize {
 }
 
 /// Once per frame: rotate the edge snapshots, sample the pads, and derive
-/// canonical buttons and axes.
+/// canonical buttons and axes. A pad reads idle until its connect has been
+/// delivered by `pollEvents`: a pad first sampled here (its probe fell due
+/// between `pollEvents` and `update`) is not known to the game yet, so its
+/// held buttons wait, and read as press edges on the first frame after the
+/// connect is delivered.
 pub fn update() void {
     if (!initialized) init();
     for (&pads) |*p| p.prev_buttons = p.cur_buttons;
     refresh();
     for (&pads) |*p| {
-        p.cur_buttons = buttonsFrom(p.raw);
-        p.axes = axesFrom(p.raw);
+        const raw: XINPUT_GAMEPAD = if (live(p)) p.raw else .{};
+        p.cur_buttons = buttonsFrom(raw);
+        p.axes = axesFrom(raw);
     }
+}
+
+/// Connected now, and its connect delivered.
+fn live(p: *const Pad) bool {
+    return p.connected and p.reported;
 }
 
 pub fn isAvailable(slot: u32) bool {
     if (slot >= MAX_PADS) return false;
-    return pads[slot].connected;
+    return live(&pads[slot]);
 }
 
 pub fn isButtonDown(slot: u32, button: u32) bool {
     if (slot >= MAX_PADS or button > MAX_CANONICAL_BUTTON) return false;
     const p = &pads[slot];
-    return p.connected and p.cur_buttons[button];
+    return live(p) and p.cur_buttons[button];
 }
 
 pub fn isButtonPressed(slot: u32, button: u32) bool {
     if (slot >= MAX_PADS or button > MAX_CANONICAL_BUTTON) return false;
     const p = &pads[slot];
-    return p.connected and p.cur_buttons[button] and !p.prev_buttons[button];
+    return live(p) and p.cur_buttons[button] and !p.prev_buttons[button];
 }
 
 pub fn axisValue(slot: u32, axis: u32) f32 {
     if (slot >= MAX_PADS or axis >= AXIS_COUNT) return 0;
     const p = &pads[slot];
-    return if (p.connected) p.axes[axis] else 0;
+    return if (live(p)) p.axes[axis] else 0;
 }
 
 // ── Tests (every host, against a fake XInputGetState) ──────────────────
@@ -374,6 +395,12 @@ const Fake = struct {
         init();
     }
 };
+
+/// Deliver pending hotplug edges, as the driver does before `update()`.
+fn drain() usize {
+    var evs: [8]GamepadEvent = undefined;
+    return pollEvents(&evs);
+}
 
 fn btn(b: Button) u32 {
     return mapping.buttonCode(b);
@@ -468,6 +495,56 @@ test "xinput: describe is current before the first frame and keeps hotplug edges
     try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
 }
 
+test "xinput: a connect that did not fit is still delivered after a quick unplug" {
+    Fake.install();
+    defer deinit();
+
+    var evs: [4]GamepadEvent = undefined;
+    Fake.present[0] = true;
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0])); // no room
+    Fake.present[0] = false;
+    // Room for one: the pending connect comes first, the disconnect waits.
+    try testing.expectEqual(@as(usize, 1), pollEvents(evs[0..1]));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+
+    // Both edges in one drain, in order.
+    Fake.now += EMPTY_SLOT_PROBE_INTERVAL_NS;
+    Fake.present[0] = true;
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    Fake.present[0] = false;
+    try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+    try testing.expect(!isAvailable(0));
+}
+
+test "xinput: a pad found by update() reads idle until its connect is delivered" {
+    Fake.install();
+    defer deinit();
+
+    _ = drain(); // t=0: every slot probed, all empty
+    // The pad arrives and the empty-slot probe falls due between
+    // pollEvents and update: update() samples it first.
+    Fake.present[1] = true;
+    Fake.state[1] = .{ .wButtons = XINPUT_GAMEPAD_A, .sThumbLX = 32767 };
+    Fake.now += EMPTY_SLOT_PROBE_INTERVAL_NS;
+    update();
+    try testing.expect(!isAvailable(1));
+    try testing.expect(!isButtonDown(1, btn(.right_face_down)));
+    try testing.expect(!isButtonPressed(1, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(1, ax(.left_x)));
+
+    // Next frame: the connect is delivered, then the held A is a press.
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+    try testing.expect(isAvailable(1));
+    try testing.expect(isButtonPressed(1, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 1), axisValue(1, ax(.left_x)));
+}
+
 test "xinput: empty slots are probed at most once per interval" {
     Fake.install();
     defer deinit();
@@ -489,6 +566,7 @@ test "xinput: button down and pressed edges, axes, across updates" {
 
     Fake.present[1] = true;
     Fake.state[1] = .{ .wButtons = XINPUT_GAMEPAD_A, .sThumbLX = 32767 };
+    _ = drain();
     update();
     try testing.expect(isButtonDown(1, btn(.right_face_down)));
     try testing.expect(isButtonPressed(1, btn(.right_face_down)));
@@ -515,6 +593,7 @@ test "xinput: a disconnected pad reads idle" {
 
     Fake.present[0] = true;
     Fake.state[0] = .{ .wButtons = XINPUT_GAMEPAD_B, .bRightTrigger = 255 };
+    _ = drain();
     update();
     try testing.expect(isButtonDown(0, btn(.right_face_right)));
     Fake.present[0] = false;
