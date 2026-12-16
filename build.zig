@@ -11,11 +11,15 @@ const std = @import("std");
 /// Steps:
 ///   zig build test             run every unit test on the host
 ///   zig build check -Dtarget=… compile the tests and the probe for another
-///                              target (no run)
+///                              target (no run). For iOS and tvOS, which
+///                              cannot be linked without an Apple SDK, the
+///                              tests are compiled to objects and the probe
+///                              is skipped.
 ///   zig build probe            install zig-out/bin/evdev-probe, the runtime
 ///                              probe: Linux uinput check
-///                              (tools/run_detection_check.sh), and on
-///                              Windows the XInput source. -Dprobe-source=sdl2
+///                              (tools/run_detection_check.sh), on Windows
+///                              the XInput source, and on macOS the
+///                              GameController source. -Dprobe-source=sdl2
 ///                              (and -Dprobe-hidapi) builds it against
 ///                              another source
 pub fn build(b: *std.Build) void {
@@ -102,19 +106,38 @@ pub fn build(b: *std.Build) void {
     probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 
     const check_step = b.step("check", "Compile the tests and the probe for -Dtarget without running them");
-    check_step.dependOn(&unit_tests.step);
-    check_step.dependOn(&api_tests.step);
-    check_step.dependOn(&probe.step);
-    // The opt-in SDL2 source, compiled with its real loader where it is
-    // selectable.
-    // Same rule as `sdl2.supported` in src/sources/sdl2.zig.
-    const sdl2_target = switch (t.os.tag) {
-        .windows, .macos => true,
-        .linux => t.abi != .android and t.abi != .androideabi,
-        else => false,
-    };
-    if (sdl2_target) {
-        check_step.dependOn(&addProbe(b, "sdl2-probe", target, optimize, needs_libc, "sdl2", false).step);
+    // iOS and tvOS executables cannot be linked without an Apple SDK (Zig
+    // ships libSystem stubs for macOS only), so there the check compiles
+    // the same tests to objects: full semantic analysis, no link. The
+    // probe is a desktop tool and is skipped.
+    const apple_mobile = t.os.tag == .ios or t.os.tag == .tvos;
+    if (apple_mobile) {
+        const unit_obj = b.addTest(.{
+            .name = "unit",
+            .root_module = unit_tests.root_module,
+            .emit_object = true,
+        });
+        const api_obj = b.addTest(.{
+            .name = "api",
+            .root_module = api_tests.root_module,
+            .emit_object = true,
+        });
+        check_step.dependOn(&unit_obj.step);
+        check_step.dependOn(&api_obj.step);
+    } else {
+        check_step.dependOn(&unit_tests.step);
+        check_step.dependOn(&api_tests.step);
+        check_step.dependOn(&probe.step);
+        // The opt-in SDL2 source, compiled with its real loader where it is
+        // selectable. Same rule as `sdl2.supported` in src/sources/sdl2.zig.
+        const sdl2_target = switch (t.os.tag) {
+            .windows, .macos => true,
+            .linux => t.abi != .android and t.abi != .androideabi,
+            else => false,
+        };
+        if (sdl2_target) {
+            check_step.dependOn(&addProbe(b, "sdl2-probe", target, optimize, needs_libc, "sdl2", false).step);
+        }
     }
 }
 
@@ -130,7 +153,7 @@ fn addProbe(
     hidapi: bool,
 ) *std.Build.Step.Compile {
     const params = b.addWriteFiles().add(b.fmt("{s}_params.zig", .{name}), b.fmt(
-        "pub const Source = enum {{ auto, none, evdev, xinput, sdl2 }};\n" ++
+        "pub const Source = enum {{ auto, none, evdev, xinput, apple_gc, sdl2 }};\n" ++
             "pub const source: Source = .{s};\n" ++
             "pub const hidapi: bool = {};\n" ++
             "pub const max_players: i64 = 8;\n",

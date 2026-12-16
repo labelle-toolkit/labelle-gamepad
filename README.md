@@ -13,12 +13,13 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 |--------|--------|--------|
 | Linux (desktop) | evdev + libudev (`dlopen`), no SDL2 | this repo, see [docs/gamepad-linux.md](docs/gamepad-linux.md) |
 | Windows | XInput (`xinput1_4.dll`, loaded at runtime): Xbox-class pads, up to 4 | this repo, see [Windows](#windows) |
+| macOS (11+) | GameController.framework (loaded at runtime): Xbox, PlayStation, Switch Pro and MFi pads, up to 8 | this repo, see [Apple](#apple-macos-ios-tvos) |
+| iOS, tvOS | same GameController source, plus the Siri Remote as `.dpad_remote` | this repo, compile-checked in CI |
 | Windows, Linux, macOS (opt-in) | SDL2 GameController (loaded at runtime): PlayStation, Switch and anything SDL maps, up to 8 | this repo, see [SDL2](#sdl2-opt-in) |
 | everything else | null source (no controllers) | native sources below |
 
 > Native sources land one at a time:
-> Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4)),
-> Apple GameController ([#5](https://github.com/labelle-toolkit/labelle-gamepad/issues/5))
+> Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4))
 > and web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
 > Until a target's source ships, that target uses the null source: the game
 > builds and runs and sees no controller.
@@ -45,7 +46,7 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source and `.xinput` the Windows one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, GameController on macOS, iOS and tvOS, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.xinput` the Windows one and `.apple_gc` the Apple one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
 | `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Off by default: on connect, its device init can block for seconds. Only the SDL2 source reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
@@ -177,6 +178,29 @@ Windows game sees PlayStation and Switch pads.
   DirectInput pad (a DualShock 4) took up to ~0.3 s while SDL re-enumerated
   devices. Steady-state frames cost about 0.3 ms.
 
+## Apple (macOS, iOS, tvOS)
+
+The GameController source needs no build dependency: it loads `libobjc`
+and `GameController.framework` at runtime and talks to them through
+`objc_msgSend`, so the plugin still builds for Apple targets from any host.
+It sees every pad GameController supports: Xbox One and Series, DualShock 4,
+DualSense, Switch Pro and MFi pads, up to 8 at a time; a new pad takes the
+lowest free slot. Hotplug is found by polling `[GCController controllers]`
+each frame, with no notification observer. The name is the pad's
+`vendorName`, the type comes from its `productCategory` (macOS 11+, iOS 14+)
+or name, and there is no `guid` (GameController exposes no stable id). The
+Home button reads as `.middle` where the OS reports it (macOS 11+, iOS 14+).
+On tvOS the Siri Remote reports `source_class = .dpad_remote`: its touch
+surface reads as the d-pad and the left stick, the click as
+`right_face_down`, play/pause as `right_face_left` and Menu as
+`middle_right`.
+
+GameController discovers pads and delivers their input through the app's
+main run loop, which every windowed game runs. A game gets pad input only
+while it is in the foreground; in the background its pads read at rest.
+(The macOS probe turns on `shouldMonitorBackgroundEvents` so it can run from
+a terminal; the source does not.)
+
 ## Develop
 
 Zig 0.17.1.
@@ -185,12 +209,13 @@ Zig 0.17.1.
 zig build test --summary all            # unit + API tests on the host
 zig build check -Dtarget=x86_64-windows # compile the tests and probe for another target
 sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
-zig build probe && zig-out/bin/evdev-probe # Windows: watch XInput pads for 16 s
+zig build probe && zig-out/bin/evdev-probe # Windows, macOS: watch XInput / GameController pads for 16 s
 python tools/xinput_feeder.py           # Windows: virtual pads for the probe (ViGEmBus + vgamepad)
 zig build probe -Dprobe-source=sdl2     # the probe on the SDL2 source (put SDL2.dll in zig-out/bin)
 python tools/xinput_feeder.py --ds4     # pad B as a DualShock 4, for the SDL2 source
 ```
 
 CI runs the tests on Linux, macOS and Windows, the compile check for Linux
-(glibc, musl, Android), Windows and macOS targets, and the uinput runtime
-check on Linux.
+(glibc, musl, Android), Windows, macOS, iOS and tvOS targets, and the uinput
+runtime check on Linux. iOS and tvOS cannot be linked without an Apple SDK,
+so their check compiles the tests to objects.
