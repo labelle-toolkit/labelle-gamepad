@@ -253,6 +253,47 @@ fn activityMissing() bool {
 /// the Java listener active (its callbacks never repeat an add).
 var refused_pending = std.atomic.Value(bool).init(false);
 
+/// Device ids already warned about as refused (no free record), so the
+/// warning comes once per device and not on every re-enumeration (#24). An
+/// id leaves the set when it gets a record, or when `deviceRemoved` reports
+/// it. The JNI glue only reports devices it had reported as added, which a
+/// refused one never was, so a refused device that goes away usually stays
+/// in the set. So that such stale ids can't fill it for good, a new id
+/// replaces a stored one in turn once it is full. Android doesn't reuse
+/// device ids, so a stale id costs nothing else; at worst a device still
+/// refused after 32 newer refusals is warned about once more. Guarded by
+/// `lock`.
+var refused_warned: [MAX_REFUSED_WARNED]i32 = undefined;
+var refused_warned_len: usize = 0;
+/// The entry the next id replaces when the set is full.
+var refused_warned_next: usize = 0;
+const MAX_REFUSED_WARNED = 32;
+/// Test seam: refusal warnings that would have been logged.
+var test_refused_warnings: u32 = 0;
+
+/// True when `device_id`'s refusal should be warned about: the first time
+/// for that id. Caller holds `lock`.
+fn firstRefusalLocked(device_id: i32) bool {
+    for (refused_warned[0..refused_warned_len]) |id| if (id == device_id) return false;
+    if (refused_warned_len < refused_warned.len) {
+        refused_warned[refused_warned_len] = device_id;
+        refused_warned_len += 1;
+    } else {
+        refused_warned[refused_warned_next] = device_id;
+        refused_warned_next = (refused_warned_next + 1) % refused_warned.len;
+    }
+    return true;
+}
+
+/// Forget a refused id, so a later refusal warns again. Caller holds `lock`.
+fn forgetRefusalLocked(device_id: i32) void {
+    for (refused_warned[0..refused_warned_len], 0..) |id, i| if (id == device_id) {
+        refused_warned_len -= 1;
+        refused_warned[i] = refused_warned[refused_warned_len];
+        return;
+    };
+}
+
 fn findLocked(device_id: i32) ?*Pad {
     for (&pads) |*p| {
         if (p.in_use and p.device_id == device_id) return p;
@@ -300,11 +341,16 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
         }
         break :blk null;
     } orelse {
-        if (!builtin.is_test)
-            std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+        if (firstRefusalLocked(device_id)) {
+            if (builtin.is_test)
+                test_refused_warnings += 1
+            else
+                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+        }
         refused_pending.store(true, .release);
         return false;
     };
+    forgetRefusalLocked(device_id);
     p.setName(name_text);
     // No descriptor, no identity: an empty one would give every such
     // pad the same reconnect key.
@@ -322,6 +368,7 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
 pub fn deviceRemoved(device_id: i32) void {
     lock.lock();
     defer lock.unlock();
+    forgetRefusalLocked(device_id);
     const p = findLocked(device_id) orelse return;
     p.toggle(false);
     state.removeDevice(device_id);
@@ -512,6 +559,9 @@ pub fn deinit() void {
     refused_pending.store(false, .release);
     lock.lock();
     pads = @splat(.{});
+    refused_warned_len = 0;
+    refused_warned_next = 0;
+    test_refused_warnings = 0;
     lock.unlock();
     state.reset();
 }
@@ -797,6 +847,45 @@ test "android: a missing activity warns once, after ACTIVITY_WARN_AFTER_CALLS ca
     // deinit starts the count over.
     deinit();
     try testing.expect(!activityMissing());
+}
+
+test "android: a refused device is warned about once per id, again after it is removed (#24)" {
+    fresh();
+    defer deinit();
+
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(i), PAD_SOURCES, "Pad", "d"));
+
+    // Every re-enumeration offers the 9th pad again: one warning only.
+    for (0..5) |_| try testing.expect(!deviceAdded(100, PAD_SOURCES, "Extra", "e"));
+    try testing.expectEqual(@as(u32, 1), test_refused_warnings);
+
+    // Another refused device gets its own warning.
+    try testing.expect(!deviceAdded(101, PAD_SOURCES, "Extra 2", "f"));
+    try testing.expectEqual(@as(u32, 2), test_refused_warnings);
+
+    // Removed, then refused again: warned again.
+    deviceRemoved(100);
+    try testing.expect(!deviceAdded(100, PAD_SOURCES, "Extra", "e"));
+    try testing.expectEqual(@as(u32, 3), test_refused_warnings);
+}
+
+test "android: refused ids whose removal never arrives can't fill the warned set for good (#24)" {
+    fresh();
+    defer deinit();
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(i), PAD_SOURCES, "Pad", "d"));
+
+    // More refused devices than the set holds, none reported as removed
+    // (the JNI glue never reports a device it never added).
+    const n = MAX_REFUSED_WARNED + 1;
+    for (0..n) |k| _ = deviceAdded(@intCast(1000 + k), PAD_SOURCES, "Extra", "e");
+    try testing.expectEqual(@as(u32, n), test_refused_warnings);
+
+    // The newest one still warns only once on a re-enumeration ...
+    _ = deviceAdded(@intCast(1000 + n - 1), PAD_SOURCES, "Extra", "e");
+    try testing.expectEqual(@as(u32, n), test_refused_warnings);
+    // ... and the oldest, replaced to make room, warns once more.
+    _ = deviceAdded(1000, PAD_SOURCES, "Extra", "e");
+    try testing.expectEqual(@as(u32, n + 1), test_refused_warnings);
 }
 
 test "android: a hat press and release batched into one motion event is still a press" {
