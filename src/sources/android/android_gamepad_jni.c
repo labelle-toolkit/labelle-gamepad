@@ -542,16 +542,73 @@ static jobject make_main_handler(JNIEnv *env) {
     return handler;
 }
 
+// Load an APK class by its binary name ("com.example.Foo") through the
+// activity's own class loader (labelle-gamepad#21). This thread was attached
+// with AttachCurrentThread, so a plain FindClass here resolves against the
+// SYSTEM class loader, which never sees the app's classes.dex: the shim would
+// read as absent even when packaged. Returns a local ref, or NULL with no
+// exception pending.
+static jclass load_app_class(JNIEnv *env, jobject activity, const char *name) {
+    if (activity == NULL) {
+        return NULL;
+    }
+    jclass result = NULL;
+    jclass activity_cls = (*env)->GetObjectClass(env, activity);
+    jmethodID mid_get_loader = activity_cls
+        ? (*env)->GetMethodID(env, activity_cls, "getClassLoader",
+                              "()Ljava/lang/ClassLoader;")
+        : NULL;
+    jobject loader = mid_get_loader
+        ? (*env)->CallObjectMethod(env, activity, mid_get_loader)
+        : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        loader = NULL;
+    }
+    if (loader != NULL) {
+        jclass loader_cls = (*env)->FindClass(env, "java/lang/ClassLoader");
+        jmethodID mid_load = loader_cls
+            ? (*env)->GetMethodID(env, loader_cls, "loadClass",
+                                  "(Ljava/lang/String;)Ljava/lang/Class;")
+            : NULL;
+        jstring jname = mid_load ? (*env)->NewStringUTF(env, name) : NULL;
+        if (jname != NULL) {
+            result = (jclass)(*env)->CallObjectMethod(env, loader, mid_load, jname);
+            (*env)->DeleteLocalRef(env, jname);
+        }
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env); // ClassNotFoundException: not packaged
+            result = NULL;
+        }
+        if (loader_cls) {
+            (*env)->DeleteLocalRef(env, loader_cls);
+        }
+        (*env)->DeleteLocalRef(env, loader);
+    } else if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    if (activity_cls) {
+        (*env)->DeleteLocalRef(env, activity_cls);
+    }
+    return result;
+}
+
 // Register the in-APK LabelleInputDeviceListener shim (#258). No-op (leaving the
 // poll fallback as the only live path) when the class is absent — which is the
 // case until labelle-cli ships the classes.dex packaging step. Sets
-// g_listener_active on success.
-static void register_listener(JNIEnv *env) {
+// g_listener_active on success. The class is resolved through the activity's
+// class loader (#21); FindClass is only a fallback, for a thread that happens
+// to carry the app loader already.
+static void register_listener(JNIEnv *env, jobject activity) {
     if (g_input_manager == NULL) {
         return; // nothing to register with; polling has nothing to read either
     }
-    jclass listener_cls = (*env)->FindClass(
-        env, "com/labelle/gamepad/LabelleInputDeviceListener");
+    jclass listener_cls = load_app_class(
+        env, activity, "com.labelle.gamepad.LabelleInputDeviceListener");
+    if (listener_cls == NULL) {
+        listener_cls = (*env)->FindClass(
+            env, "com/labelle/gamepad/LabelleInputDeviceListener");
+    }
     if (listener_cls == NULL) {
         (*env)->ExceptionClear(env);
         return; // no helper class — startup enumeration + polling only
@@ -642,7 +699,7 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
     // Register BEFORE enumerating: registration does not replay devices that
     // are already present, so a pad plugged in between an enumeration and the
     // registration would otherwise be reported by neither path.
-    register_listener(env);
+    register_listener(env, activity->clazz);
     enumerate_existing(env);
 }
 
