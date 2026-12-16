@@ -7,9 +7,14 @@ A game that wants a gamepad declares this plugin. A game that does not has no
 gamepad. The design, the owner's decisions and the release plan are in the
 Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 
-> **Status: bootstrap.** The API, events, ControllerManager and the null
-> source are in place. Native sources land one at a time: Linux evdev
-> ([#3](https://github.com/labelle-toolkit/labelle-gamepad/issues/3)),
+## Platforms
+
+| Target | Source | Status |
+|--------|--------|--------|
+| Linux (desktop) | evdev + libudev (`dlopen`), no SDL2 | this repo, see [docs/gamepad-linux.md](docs/gamepad-linux.md) |
+| everything else | null source (no controllers) | native sources below |
+
+> Native sources land one at a time:
 > Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4)),
 > Apple GameController ([#5](https://github.com/labelle-toolkit/labelle-gamepad/issues/5)),
 > SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)),
@@ -40,7 +45,7 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (the null source where none exists yet). `.none` compiles the null source everywhere. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source and is a compile error on other targets. |
 | `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Only the SDL2 source (#6) reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
@@ -124,14 +129,26 @@ the plugin uses only that.
 The plugin has no build dependencies: it talks to the game through
 `anytype`, and native sources load their platform libraries at runtime.
 
+## Linux
+
+The evdev source needs no build dependency: libudev is loaded at runtime.
+To read a pad, the user needs access to `/dev/input/event*`. Install the
+udev rule shipped in [`share/udev/99-labelle-gamepads.rules`](share/udev/99-labelle-gamepads.rules)
+or join the `input` group. A pad the game can see but not open still fires
+`gamepad.connected`, and `gamepad.describe` reports it as
+`.permission_denied`. Details, Flatpak and troubleshooting:
+[docs/gamepad-linux.md](docs/gamepad-linux.md).
+
 ## Develop
 
 Zig 0.17.1.
 
 ```sh
 zig build test --summary all            # unit + API tests on the host
-zig build check -Dtarget=x86_64-windows # compile the tests for another target
+zig build check -Dtarget=x86_64-windows # compile the tests and probe for another target
+sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
 ```
 
-CI runs the tests on Linux, macOS and Windows, and the compile check for
-Linux, Windows and macOS targets.
+CI runs the tests on Linux, macOS and Windows, the compile check for Linux
+(glibc, musl, Android), Windows and macOS targets, and the uinput runtime
+check on Linux.

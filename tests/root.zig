@@ -1,6 +1,6 @@
 //! Black-box tests through the public `gamepad` module, the way a game
-//! imports it. Built with the default params (src/default_params.zig), so
-//! the active source is the null source on every host.
+//! imports it. Built with tests/test_params.zig: the defaults, except
+//! `.source = .none`, so no test depends on the host's controllers.
 
 const std = @import("std");
 const testing = std.testing;
@@ -12,7 +12,7 @@ test {
     _ = @import("driver_test.zig");
 }
 
-test "default params: auto source, 8 players, no hidapi" {
+test "params reach the module: null source, 8 players, no hidapi" {
     try testing.expectEqualStrings("none", gamepad.source_name);
     try testing.expectEqual(@as(usize, 8), gamepad.max_players);
     try testing.expectEqual(@as(usize, 8), gamepad.PlayersManager.capacity_players);
