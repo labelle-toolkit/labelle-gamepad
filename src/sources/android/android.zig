@@ -1,0 +1,742 @@
+//! Android gamepad source (labelle-toolkit/labelle-gamepad#4).
+//!
+//! Merges labelle-android-gamepad (the per-device state, the InputManager JNI
+//! glue and the Java shim) with the hotplug registry of labelle-core's
+//! `gamepad_source/android.zig`. Nothing here goes through a backend: input
+//! arrives through core's generic Android seam, `core.android` (labelle-core
+//! v3.1.0, labelle-core#89), which backends feed (labelle-bgfx v0.54.0 offers
+//! every `AInputEvent` to its listeners first, labelle-bgfx#295).
+//!
+//! ## Files
+//!
+//! | File | What |
+//! |------|------|
+//! | `android.zig` (this) | the source: hotplug registry, the `core.android` input listener, per-frame state |
+//! | `state.zig` | per-device buttons and axes, keycode mapping, axis-routing quirks (pure Zig) |
+//! | `android_gamepad_jni.c` | InputManager enumeration, polling and the Java listener binding (JNI) |
+//! | `java/com/labelle/gamepad/LabelleInputDeviceListener.java` | the live-hotplug shim (needs APK packaging that does not exist yet) |
+//!
+//! The C file needs the NDK headers, so it is compiled into the game, not
+//! here: the plugin's build hook (`plugin.hook.zig` `postWire`) adds it with
+//! `-landroid -llog` on Android targets.
+//!
+//! ## How it works
+//!
+//! * **Setup** (`init`, from `Systems.setup`): registers `onInputEvent` with
+//!   `core.android.addInputEventListener` and starts the JNI glue with
+//!   `core.android.nativeActivity()`. When the activity does not exist yet,
+//!   the JNI start is retried on every `pollEvents`.
+//! * **Hotplug**: the JNI glue reports gamepad/joystick devices (startup
+//!   enumeration, then the Java listener when the APK ships it, else a
+//!   throttled re-enumeration from `pollEvents`) through
+//!   `labelle_gamepad_android_device_added/_removed`. The registry keeps one
+//!   record per Android device id, and `pollEvents` turns its transitions
+//!   into `GamepadEvent`s with the edge-ack invariant (`types.GamepadEvent`):
+//!   a pad's reported state advances only when its event was written to
+//!   `out`, and a connect plus disconnect between two drains still yields
+//!   both events, in order.
+//! * **Input**: `onInputEvent` takes gamepad KEY events (from a GAMEPAD or
+//!   JOYSTICK source) and JOYSTICK MOTION events, feeds them to `state.zig`
+//!   and consumes them, so the backend's own handling skips them. BACK from a
+//!   pad is consumed too (controllers map B or select to it; unconsumed, it
+//!   would quit the activity), the routing labelle-bgfx did itself before
+//!   the seam. Other keys (HOME, volume) and touch pass through.
+//! * **State**: `update()` copies each pad's canonical buttons and axes once
+//!   per frame and derives the press edges. A pad reads idle until its
+//!   connect has been delivered by `pollEvents`; a button held at that point
+//!   reads as a press on the first frame after.
+//! * **Identity**: `slot` is the Android device id (sparse, stable while
+//!   connected), `name` is `InputDevice.getName()`, `guid` is a hash of
+//!   `InputDevice.getDescriptor()`, `type_hint` comes from the name.
+//!
+//! ## Threading
+//!
+//! Input events arrive on the NativeActivity glue thread, which is the game
+//! thread. JNI hotplug callbacks may arrive on the main Looper thread, so the
+//! registry is guarded by a spinlock (hotplug rate, a few loads and stores).
+//!
+//! ## Host / cross-compile
+//!
+//! Everything that touches the NDK, JNI or `labelle-core` is behind
+//! `is_android`, so the file compiles on every target and its logic is unit
+//! tested on the host by calling the registry and the routing directly.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const types = @import("../../types.zig");
+const mapping = @import("../../mapping.zig");
+pub const state = @import("state.zig");
+
+const GamepadEvent = types.GamepadEvent;
+const GamepadDescription = types.GamepadDescription;
+
+/// There is no `Os.Tag.android`; Android is an ABI of `.linux`.
+pub const is_android = builtin.target.abi == .android or builtin.target.abi == .androideabi;
+
+pub const name = "android";
+
+/// Pads tracked at once (Android exposes a handful of input devices).
+pub const MAX_PADS = 8;
+
+/// Without the Java listener, re-enumerate the input devices every this many
+/// `pollEvents` calls (about twice a second at 60 fps). Startup enumeration
+/// already ran in `init`.
+pub const POLL_EVERY_N_CALLS: u32 = 30;
+
+const MAX_BUTTONS = state.MAX_BUTTONS;
+const AXIS_COUNT = state.MAX_AXES;
+
+// ── Android constants (android/input.h, android.view.InputDevice) ──────
+
+pub const SOURCE_DPAD: i32 = 0x00000201;
+pub const SOURCE_GAMEPAD: i32 = 0x00000401;
+pub const SOURCE_TOUCHSCREEN: i32 = 0x00001002;
+pub const SOURCE_JOYSTICK: i32 = 0x01000010;
+
+pub const AINPUT_EVENT_TYPE_KEY: i32 = 1;
+pub const AINPUT_EVENT_TYPE_MOTION: i32 = 2;
+pub const AKEY_EVENT_ACTION_DOWN: i32 = 0;
+pub const AKEY_EVENT_ACTION_UP: i32 = 1;
+pub const AKEYCODE_BACK: i32 = 4;
+const AKEYCODE_VOLUME_UP: i32 = 24;
+
+/// `AMOTION_EVENT_AXIS_*` ids, in the `state.FA_*` order `applyMotion` takes.
+pub const forwarded_axis_ids = [state.FORWARDED_AXIS_COUNT]i32{
+    0, // AXIS_X        → FA_X
+    1, // AXIS_Y        → FA_Y
+    11, // AXIS_Z       → FA_Z
+    14, // AXIS_RZ      → FA_RZ
+    12, // AXIS_RX      → FA_RX
+    13, // AXIS_RY      → FA_RY
+    17, // AXIS_LTRIGGER → FA_LTRIGGER
+    18, // AXIS_RTRIGGER → FA_RTRIGGER
+    22, // AXIS_GAS     → FA_GAS
+    23, // AXIS_BRAKE   → FA_BRAKE
+    15, // AXIS_HAT_X   → FA_HAT_X
+    16, // AXIS_HAT_Y   → FA_HAT_Y
+};
+
+/// Classify a device from its `InputDevice.getSources()` bitmask. A real
+/// controller (gamepad or joystick bits) wins over a bare d-pad; a device
+/// with only the d-pad (TV remote, set-top box) is `.dpad_remote`.
+pub fn classifySources(sources: i32) types.SourceClass {
+    if ((sources & SOURCE_GAMEPAD) == SOURCE_GAMEPAD) return .gamepad;
+    if ((sources & SOURCE_JOYSTICK) == SOURCE_JOYSTICK) return .gamepad;
+    if ((sources & SOURCE_DPAD) == SOURCE_DPAD) return .dpad_remote;
+    return .unknown;
+}
+
+/// True when an input event's source is a controller.
+pub fn fromPad(source: i32) bool {
+    return (source & SOURCE_GAMEPAD) == SOURCE_GAMEPAD or
+        (source & SOURCE_JOYSTICK) == SOURCE_JOYSTICK;
+}
+
+/// Hash a device descriptor (stable per physical device) into a 16-byte
+/// reconnection key. Identity, not crypto.
+pub fn descriptorGuid(descriptor: []const u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    const lo = std.hash.Wyhash.hash(0x9E3779B97F4A7C15, descriptor);
+    const hi = std.hash.Wyhash.hash(0xC2B2AE3D27D4EB4F, descriptor);
+    std.mem.writeInt(u64, out[0..8], lo, .little);
+    std.mem.writeInt(u64, out[8..16], hi, .little);
+    return out;
+}
+
+// ── Input routing (pure; the listener applies the result) ──────────────
+
+pub const KeyRoute = enum {
+    /// Not ours: the backend handles it.
+    pass,
+    /// A controller button went down: apply it and consume.
+    press,
+    /// A controller button went up: apply it and consume.
+    release,
+    /// From a controller, no state change, but consume it (BACK, or a key
+    /// action other than down/up for a mapped button).
+    consume,
+};
+
+/// What the listener does with a KEY event.
+pub fn routeKey(source: i32, keycode: i32, action: i32) KeyRoute {
+    if (!fromPad(source)) return .pass;
+    if (keycode == AKEYCODE_BACK) return .consume;
+    if (state.keycodeToButton(keycode) == null) return .pass; // HOME, volume, …
+    return switch (action) {
+        AKEY_EVENT_ACTION_DOWN => .press,
+        AKEY_EVENT_ACTION_UP => .release,
+        else => .consume,
+    };
+}
+
+/// True when a MOTION event carries controller axes (sticks, triggers, hat).
+pub fn routeMotion(source: i32) bool {
+    return (source & SOURCE_JOYSTICK) == SOURCE_JOYSTICK;
+}
+
+// ── Hotplug registry + per-frame state ─────────────────────────────────
+
+const Pad = struct {
+    // Registry (any thread, under `lock`).
+    in_use: bool = false,
+    device_id: i32 = 0,
+    /// Live: the JNI glue reports the device present.
+    connected: bool = false,
+    /// What `pollEvents` last delivered for this pad (edge-ack state).
+    reported: bool = false,
+    /// Live transitions not delivered yet: 0, 1 or 2. Always `reported`
+    /// toggled `pending` times equals `connected`; past 2 a full cycle is
+    /// folded away (2 is kept for an even count, 1 for an odd one).
+    pending: u8 = 0,
+    name: [types.NAME_CAPACITY:0]u8 = @splat(0),
+    name_len: u8 = 0,
+    guid: ?[16]u8 = null,
+    source_class: types.SourceClass = .unknown,
+    type_hint: types.TypeHint = .unknown,
+
+    // Frame state (written by `update`, under `lock`).
+    was_live: bool = false,
+    prev_buttons: [MAX_BUTTONS]bool = @splat(false),
+    cur_buttons: [MAX_BUTTONS]bool = @splat(false),
+    axes: [AXIS_COUNT]f32 = @splat(0),
+
+    fn nameSlice(self: *const Pad) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    fn setName(self: *Pad, text: []const u8) void {
+        const n = @min(text.len, types.NAME_CAPACITY);
+        @memcpy(self.name[0..n], text[0..n]);
+        @memset(self.name[n..], 0);
+        self.name_len = @intCast(n);
+    }
+
+    fn toggle(self: *Pad, now_connected: bool) void {
+        if (self.connected == now_connected) return;
+        self.connected = now_connected;
+        self.pending = if (self.pending == 2) 1 else self.pending + 1;
+    }
+
+    /// Nothing left to deliver and not present: the record can be reused.
+    fn idle(self: *const Pad) bool {
+        return !self.connected and !self.reported and self.pending == 0;
+    }
+};
+
+var pads: [MAX_PADS]Pad = @splat(.{});
+var lock: state.SpinLock = .{};
+var initialized: bool = false;
+var jni_started: bool = false;
+var poll_countdown: u32 = 0;
+
+fn findLocked(device_id: i32) ?*Pad {
+    for (&pads) |*p| {
+        if (p.in_use and p.device_id == device_id) return p;
+    }
+    return null;
+}
+
+fn slotPadLocked(slot: u32) ?*Pad {
+    return findLocked(@bitCast(slot));
+}
+
+/// Connected now, and its connect delivered.
+fn live(p: *const Pad) bool {
+    return p.connected and p.reported;
+}
+
+/// The JNI glue found a gamepad/joystick device (`device_added`). Any
+/// thread. Re-reporting a connected device refreshes its identity only.
+pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descriptor: []const u8) void {
+    {
+        lock.lock();
+        defer lock.unlock();
+        const p = findLocked(device_id) orelse blk: {
+            for (&pads) |*q| {
+                if (!q.in_use or q.idle()) {
+                    q.* = .{ .in_use = true, .device_id = device_id };
+                    break :blk q;
+                }
+            }
+            break :blk null;
+        } orelse {
+            if (!builtin.is_test)
+                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored", .{ MAX_PADS, device_id });
+            return;
+        };
+        p.setName(name_text);
+        p.guid = descriptorGuid(descriptor);
+        p.source_class = classifySources(sources);
+        p.type_hint = mapping.typeHintFromName(p.nameSlice());
+        p.toggle(true);
+    }
+    state.setDeviceQuirkByName(device_id, name_text);
+}
+
+/// The JNI glue lost a device (`device_removed`). Any thread.
+pub fn deviceRemoved(device_id: i32) void {
+    {
+        lock.lock();
+        defer lock.unlock();
+        const p = findLocked(device_id) orelse return;
+        p.toggle(false);
+    }
+    state.removeDevice(device_id);
+}
+
+// ── Platform layer (Android only) ──────────────────────────────────────
+
+/// labelle-core's generic Android seam. Imported only on Android: the plugin
+/// has no build dependency on core elsewhere. In a game the assembler injects
+/// the game's own core under `labelle-core`; standalone, build.zig wires the
+/// pinned v3.1.0.
+const core_android = if (is_android) blk: {
+    const core = @import("labelle-core");
+    if (!@hasDecl(core, "android"))
+        @compileError("labelle-gamepad: the Android source needs labelle-core >= 3.1.0 (`core.android`)");
+    break :blk core.android;
+} else struct {};
+
+const ndk = if (is_android) struct {
+    const AInputEvent = core_android.AInputEvent;
+    extern fn AInputEvent_getType(event: *AInputEvent) i32;
+    extern fn AInputEvent_getSource(event: *AInputEvent) i32;
+    extern fn AInputEvent_getDeviceId(event: *AInputEvent) i32;
+    extern fn AKeyEvent_getAction(event: *AInputEvent) i32;
+    extern fn AKeyEvent_getKeyCode(event: *AInputEvent) i32;
+    extern fn AMotionEvent_getAxisValue(event: *AInputEvent, axis: i32, pointer_index: usize) f32;
+
+    // android_gamepad_jni.c
+    extern fn labelle_gamepad_android_init(activity: ?*const anyopaque) void;
+    extern fn labelle_gamepad_android_poll() void;
+    extern fn labelle_gamepad_android_listener_active() c_int;
+    extern fn labelle_gamepad_android_shutdown() void;
+} else struct {};
+
+comptime {
+    if (is_android) {
+        @export(&deviceAddedC, .{ .name = "labelle_gamepad_android_device_added" });
+        @export(&deviceRemovedC, .{ .name = "labelle_gamepad_android_device_removed" });
+    }
+}
+
+fn deviceAddedC(
+    device_id: i32,
+    sources: i32,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    descriptor_ptr: [*]const u8,
+    descriptor_len: usize,
+) callconv(.c) void {
+    deviceAdded(device_id, sources, name_ptr[0..name_len], descriptor_ptr[0..descriptor_len]);
+}
+
+fn deviceRemovedC(device_id: i32) callconv(.c) void {
+    deviceRemoved(device_id);
+}
+
+/// The `core.android` input listener. True consumes the event: later
+/// listeners and the backend's own handling skip it.
+fn onInputEvent(event: *core_android.AInputEvent) bool {
+    const etype = ndk.AInputEvent_getType(event);
+    const source = ndk.AInputEvent_getSource(event);
+    const device_id = ndk.AInputEvent_getDeviceId(event);
+    if (etype == AINPUT_EVENT_TYPE_KEY) {
+        const keycode = ndk.AKeyEvent_getKeyCode(event);
+        switch (routeKey(source, keycode, ndk.AKeyEvent_getAction(event))) {
+            .pass => return false,
+            .press => state.applyKey(device_id, keycode, true),
+            .release => state.applyKey(device_id, keycode, false),
+            .consume => {},
+        }
+        return true;
+    }
+    if (etype == AINPUT_EVENT_TYPE_MOTION and routeMotion(source)) {
+        var axes: [state.FORWARDED_AXIS_COUNT]f32 = undefined;
+        for (&axes, forwarded_axis_ids) |*v, axis| v.* = ndk.AMotionEvent_getAxisValue(event, axis, 0);
+        state.applyMotion(device_id, axes);
+        return true;
+    }
+    return false;
+}
+
+/// Start the JNI glue once the activity exists. Cheap when already started.
+fn startJni() void {
+    if (comptime is_android) {
+        if (jni_started) return;
+        const activity = core_android.nativeActivity() orelse return;
+        jni_started = true;
+        poll_countdown = POLL_EVERY_N_CALLS;
+        ndk.labelle_gamepad_android_init(activity);
+    }
+}
+
+/// Without the Java listener, re-enumerate every `POLL_EVERY_N_CALLS` calls.
+fn pollJni() void {
+    if (comptime is_android) {
+        if (!jni_started) return;
+        if (ndk.labelle_gamepad_android_listener_active() != 0) return;
+        if (poll_countdown > 0) {
+            poll_countdown -= 1;
+            return;
+        }
+        poll_countdown = POLL_EVERY_N_CALLS;
+        ndk.labelle_gamepad_android_poll();
+    }
+}
+
+// ── The source contract ────────────────────────────────────────────────
+
+pub fn init() void {
+    if (initialized) return;
+    initialized = true;
+    if (comptime is_android) {
+        core_android.addInputEventListener(&onInputEvent) catch {
+            std.log.scoped(.gamepad).warn("android: core.android has no room for another input listener; controller input disabled", .{});
+        };
+        startJni();
+    }
+}
+
+pub fn deinit() void {
+    if (comptime is_android) {
+        if (initialized) core_android.removeInputEventListener(&onInputEvent);
+        if (jni_started) ndk.labelle_gamepad_android_shutdown();
+    }
+    jni_started = false;
+    initialized = false;
+    poll_countdown = 0;
+    lock.lock();
+    pads = @splat(.{});
+    lock.unlock();
+    state.reset();
+}
+
+/// Drain hotplug edges: every undelivered transition of every pad, in
+/// order. A pad's delivered state advances only when its event fits in
+/// `out`, so an edge that doesn't fit re-fires next call.
+pub fn pollEvents(out: []GamepadEvent) usize {
+    if (!initialized) init();
+    startJni();
+    pollJni();
+    lock.lock();
+    defer lock.unlock();
+    var written: usize = 0;
+    for (&pads) |*p| {
+        if (!p.in_use) continue;
+        while (p.pending > 0) : (p.pending -= 1) {
+            if (written == out.len) return written;
+            const slot: u32 = @bitCast(p.device_id);
+            const connecting = !p.reported;
+            if (connecting) {
+                var ev = GamepadEvent.connected(slot, p.nameSlice());
+                ev.guid = p.guid;
+                ev.source_class = p.source_class;
+                ev.type_hint = p.type_hint;
+                out[written] = ev;
+            } else {
+                out[written] = GamepadEvent.disconnected(slot);
+            }
+            written += 1;
+            p.reported = connecting;
+        }
+        if (p.idle()) p.in_use = false;
+    }
+    return written;
+}
+
+/// Snapshot of the controllers the JNI glue reports present, including
+/// ones whose connect is not delivered yet.
+pub fn describe(out: []GamepadDescription) usize {
+    if (!initialized) init();
+    lock.lock();
+    defer lock.unlock();
+    var n: usize = 0;
+    for (&pads) |*p| {
+        if (n == out.len) break;
+        if (!p.in_use or !p.connected) continue;
+        var d = GamepadDescription{
+            .slot = @bitCast(p.device_id),
+            .connected = true,
+            .guid = p.guid,
+            .source_class = p.source_class,
+            .type_hint = p.type_hint,
+        };
+        d.setName(p.nameSlice());
+        out[n] = d;
+        n += 1;
+    }
+    return n;
+}
+
+/// Once per frame: copy each pad's canonical state and rotate the press
+/// edges. A pad reads idle until its connect is delivered; on the first
+/// frame after, a held button reads as a press.
+pub fn update() void {
+    if (!initialized) init();
+    lock.lock();
+    defer lock.unlock();
+    for (&pads) |*p| {
+        if (!p.in_use) continue;
+        const is_live = live(p);
+        if (is_live) {
+            const snap = state.snapshot(@bitCast(p.device_id));
+            p.prev_buttons = if (p.was_live) p.cur_buttons else @splat(false);
+            p.cur_buttons = snap.buttons;
+            p.axes = snap.axes;
+        } else {
+            p.prev_buttons = @splat(false);
+            p.cur_buttons = @splat(false);
+            p.axes = @splat(0);
+        }
+        p.was_live = is_live;
+    }
+}
+
+pub fn isAvailable(slot: u32) bool {
+    lock.lock();
+    defer lock.unlock();
+    const p = slotPadLocked(slot) orelse return false;
+    return live(p);
+}
+
+pub fn isButtonDown(slot: u32, button: u32) bool {
+    if (button >= MAX_BUTTONS) return false;
+    lock.lock();
+    defer lock.unlock();
+    const p = slotPadLocked(slot) orelse return false;
+    return live(p) and p.cur_buttons[button];
+}
+
+pub fn isButtonPressed(slot: u32, button: u32) bool {
+    if (button >= MAX_BUTTONS) return false;
+    lock.lock();
+    defer lock.unlock();
+    const p = slotPadLocked(slot) orelse return false;
+    return live(p) and p.cur_buttons[button] and !p.prev_buttons[button];
+}
+
+pub fn axisValue(slot: u32, axis: u32) f32 {
+    if (axis >= AXIS_COUNT) return 0;
+    lock.lock();
+    defer lock.unlock();
+    const p = slotPadLocked(slot) orelse return 0;
+    return if (live(p)) p.axes[axis] else 0;
+}
+
+// ── Tests (every host: the registry and routing, no JNI) ───────────────
+
+const testing = std.testing;
+
+const AKEYCODE_BUTTON_A: i32 = 96;
+const AKEYCODE_BUTTON_B: i32 = 97;
+const PAD_SOURCES: i32 = SOURCE_GAMEPAD | SOURCE_JOYSTICK;
+
+fn btn(b: types.Button) u32 {
+    return mapping.buttonCode(b);
+}
+
+fn ax(a: types.Axis) u32 {
+    return mapping.axisCode(a);
+}
+
+fn fresh() void {
+    deinit();
+    init();
+}
+
+fn drain() usize {
+    var evs: [8]GamepadEvent = undefined;
+    return pollEvents(&evs);
+}
+
+test "android: the source satisfies the contract and reads idle with no pads" {
+    fresh();
+    defer deinit();
+    update();
+    try testing.expectEqual(@as(usize, 0), drain());
+    var descs: [4]GamepadDescription = undefined;
+    try testing.expectEqual(@as(usize, 0), describe(&descs));
+    try testing.expect(!isAvailable(0));
+    try testing.expect(!isButtonDown(0, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, ax(.left_x)));
+}
+
+test "android: classifySources and fromPad" {
+    try testing.expectEqual(types.SourceClass.gamepad, classifySources(SOURCE_GAMEPAD));
+    try testing.expectEqual(types.SourceClass.gamepad, classifySources(SOURCE_JOYSTICK));
+    try testing.expectEqual(types.SourceClass.gamepad, classifySources(SOURCE_GAMEPAD | SOURCE_DPAD));
+    try testing.expectEqual(types.SourceClass.dpad_remote, classifySources(SOURCE_DPAD));
+    try testing.expectEqual(types.SourceClass.unknown, classifySources(0x00000101)); // keyboard
+    try testing.expect(fromPad(SOURCE_GAMEPAD | SOURCE_DPAD));
+    try testing.expect(fromPad(SOURCE_JOYSTICK));
+    try testing.expect(!fromPad(SOURCE_DPAD));
+    try testing.expect(!fromPad(SOURCE_TOUCHSCREEN));
+}
+
+test "android: descriptorGuid is stable and distinguishes devices" {
+    try testing.expectEqual(descriptorGuid("aa:bb"), descriptorGuid("aa:bb"));
+    try testing.expect(!std.mem.eql(u8, &descriptorGuid("aa:bb"), &descriptorGuid("cc:dd")));
+}
+
+test "android: key routing takes controller buttons and BACK, passes the rest" {
+    try testing.expectEqual(KeyRoute.press, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN));
+    try testing.expectEqual(KeyRoute.release, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_UP));
+    try testing.expectEqual(KeyRoute.consume, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, 2)); // ACTION_MULTIPLE
+    // BACK from a pad would quit the activity: consumed, no button.
+    try testing.expectEqual(KeyRoute.consume, routeKey(SOURCE_GAMEPAD, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN));
+    // The system BACK and keyboard keys stay with the backend.
+    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN));
+    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN));
+    // Unmapped keys from a pad (volume, HOME) pass through.
+    try testing.expectEqual(KeyRoute.pass, routeKey(PAD_SOURCES, AKEYCODE_VOLUME_UP, AKEY_EVENT_ACTION_DOWN));
+}
+
+test "android: motion routing takes joystick axes only" {
+    try testing.expect(routeMotion(SOURCE_JOYSTICK));
+    try testing.expect(!routeMotion(SOURCE_TOUCHSCREEN));
+    try testing.expect(!routeMotion(SOURCE_GAMEPAD));
+}
+
+test "android: forwarded axis ids follow the state module's FA_* order" {
+    try testing.expectEqual(@as(i32, 0), forwarded_axis_ids[state.FA_X]);
+    try testing.expectEqual(@as(i32, 11), forwarded_axis_ids[state.FA_Z]);
+    try testing.expectEqual(@as(i32, 14), forwarded_axis_ids[state.FA_RZ]);
+    try testing.expectEqual(@as(i32, 17), forwarded_axis_ids[state.FA_LTRIGGER]);
+    try testing.expectEqual(@as(i32, 22), forwarded_axis_ids[state.FA_GAS]);
+    try testing.expectEqual(@as(i32, 16), forwarded_axis_ids[state.FA_HAT_Y]);
+}
+
+test "android: connect and disconnect become events, with edge-ack" {
+    fresh();
+    defer deinit();
+
+    deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
+    var evs: [4]GamepadEvent = undefined;
+    // No room: the edge is not lost, it re-fires on the next drain.
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    try testing.expect(!isAvailable(9));
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(u32, 9), evs[0].slot);
+    try testing.expectEqualStrings("Xbox Wireless Controller", evs[0].nameSlice());
+    try testing.expectEqual(types.TypeHint.xbox, evs[0].type_hint);
+    try testing.expectEqual(types.SourceClass.gamepad, evs[0].source_class);
+    try testing.expectEqual(descriptorGuid("desc-9"), evs[0].guid.?);
+    try testing.expect(isAvailable(9));
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs)); // delivered once
+
+    // Re-reporting a connected pad is not a new connect.
+    deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+
+    var descs: [4]GamepadDescription = undefined;
+    try testing.expectEqual(@as(usize, 1), describe(&descs));
+    try testing.expectEqual(@as(u32, 9), descs[0].slot);
+
+    deviceRemoved(9);
+    try testing.expect(!isAvailable(9));
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(@as(u32, 9), evs[0].slot);
+    try testing.expectEqual(@as(usize, 0), describe(&descs));
+}
+
+test "android: a quick plug and unplug still yields both events, in order" {
+    fresh();
+    defer deinit();
+
+    var evs: [4]GamepadEvent = undefined;
+    deviceAdded(4, PAD_SOURCES, "Pad", "d4");
+    deviceRemoved(4);
+    // Room for one: the connect comes first, the disconnect waits.
+    try testing.expectEqual(@as(usize, 1), pollEvents(evs[0..1]));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+    try testing.expect(!isAvailable(4));
+
+    // Both edges in one drain.
+    deviceAdded(4, PAD_SOURCES, "Pad", "d4");
+    deviceRemoved(4);
+    try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+}
+
+test "android: input reads idle until the connect is delivered, then a held button is a press" {
+    fresh();
+    defer deinit();
+
+    deviceAdded(3, PAD_SOURCES, "Generic USB Gamepad", "d3");
+    state.applyKey(3, AKEYCODE_BUTTON_A, true);
+    var axes: [state.FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[state.FA_X] = 1;
+    state.applyMotion(3, axes);
+    update();
+    try testing.expect(!isAvailable(3));
+    try testing.expect(!isButtonDown(3, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(3, ax(.left_x)));
+
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+    try testing.expect(isAvailable(3));
+    try testing.expect(isButtonDown(3, btn(.right_face_down)));
+    try testing.expect(isButtonPressed(3, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 1), axisValue(3, ax(.left_x)));
+
+    update(); // still held: down, no new press
+    try testing.expect(isButtonDown(3, btn(.right_face_down)));
+    try testing.expect(!isButtonPressed(3, btn(.right_face_down)));
+
+    state.applyKey(3, AKEYCODE_BUTTON_A, false);
+    update();
+    try testing.expect(!isButtonDown(3, btn(.right_face_down)));
+
+    // A tap between two frames is still seen once.
+    state.applyKey(3, AKEYCODE_BUTTON_B, true);
+    state.applyKey(3, AKEYCODE_BUTTON_B, false);
+    update();
+    try testing.expect(isButtonPressed(3, btn(.right_face_right)));
+    update();
+    try testing.expect(!isButtonDown(3, btn(.right_face_right)));
+
+    // Out-of-range queries read idle.
+    try testing.expect(!isButtonDown(3, MAX_BUTTONS));
+    try testing.expectEqual(@as(f32, 0), axisValue(3, AXIS_COUNT));
+}
+
+test "android: a disconnected pad reads idle and its state is dropped" {
+    fresh();
+    defer deinit();
+
+    deviceAdded(2, PAD_SOURCES, "Pad", "d2");
+    _ = drain();
+    state.applyKey(2, AKEYCODE_BUTTON_A, true);
+    update();
+    try testing.expect(isButtonDown(2, btn(.right_face_down)));
+
+    deviceRemoved(2);
+    update();
+    try testing.expect(!isAvailable(2));
+    try testing.expect(!isButtonDown(2, btn(.right_face_down)));
+    try testing.expect(!state.connected(2));
+}
+
+test "android: more pads than records are ignored, freed records are reused" {
+    fresh();
+    defer deinit();
+
+    for (0..MAX_PADS + 1) |i| deviceAdded(@intCast(100 + i), PAD_SOURCES, "Pad", "d");
+    var evs: [MAX_PADS + 2]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, MAX_PADS), pollEvents(&evs));
+    try testing.expect(!isAvailable(100 + MAX_PADS));
+
+    deviceRemoved(100);
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs)); // frees the record
+    deviceAdded(200, PAD_SOURCES, "Pad", "d");
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expect(isAvailable(200));
+}

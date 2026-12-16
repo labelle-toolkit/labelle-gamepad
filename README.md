@@ -13,10 +13,10 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 |--------|--------|--------|
 | Linux (desktop) | evdev + libudev (`dlopen`), no SDL2 | this repo, see [docs/gamepad-linux.md](docs/gamepad-linux.md) |
 | Windows | XInput (`xinput1_4.dll`, loaded at runtime): Xbox-class pads, up to 4 | this repo, see [Windows](#windows) |
+| Android | InputManager (JNI) for hotplug, `AInputEvent`s through `core.android` for state | this repo, see [Android](#android) |
 | everything else | null source (no controllers) | native sources below |
 
 > Native sources land one at a time:
-> Android ([#4](https://github.com/labelle-toolkit/labelle-gamepad/issues/4)),
 > Apple GameController ([#5](https://github.com/labelle-toolkit/labelle-gamepad/issues/5)),
 > SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6))
 > and web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
@@ -45,7 +45,7 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, XInput on Windows, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source and `.xinput` the Windows one; each is a compile error on other targets. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the Android source on Android, XInput on Windows, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.android` the Android one and `.xinput` the Windows one; each is a compile error on other targets. |
 | `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Only the SDL2 source (#6) reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
@@ -126,8 +126,9 @@ stop it), and `Systems.renderMeshes` on frames where `tick` did not run,
 i.e. at time scale 0 (it draws nothing there). Once `frameBegin` is called,
 the plugin uses only that.
 
-The plugin has no build dependencies: it talks to the game through
-`anytype`, and native sources load their platform libraries at runtime.
+The plugin talks to the game through `anytype` and imports no engine.
+Desktop sources load their platform libraries at runtime, with no build
+dependency. Android is the exception, see [Android](#android).
 
 ## Linux
 
@@ -151,6 +152,39 @@ as "XInput controller", type `.xbox`, with no `guid`. The Guide button is
 not readable. PlayStation and Switch pads need the SDL2 source
 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)).
 
+## Android
+
+The Android source needs labelle-core 3.1.0 or later (`core.android`) and a
+backend that offers its input events to `core.android` listeners
+(labelle-bgfx 0.54.0 or later). It lives in
+[`src/sources/android/`](src/sources/android), merged from
+labelle-android-gamepad:
+
+- **Hotplug** comes from Android's InputManager, through JNI
+  (`android_gamepad_jni.c`): the pads present at startup, then live changes.
+  Live changes use the Java listener
+  (`java/com/labelle/gamepad/LabelleInputDeviceListener.java`) when the APK
+  ships it; no packaging step ships it yet, so the source re-enumerates the
+  devices about twice a second instead.
+- **State** comes from the raw `AInputEvent`s. The plugin registers a
+  listener with `core.android.addInputEventListener` in `Systems.setup`, and
+  the backend offers it every event first. The listener takes controller
+  buttons and stick, trigger and hat motion, and consumes them, so the
+  backend's own handling skips them. It also consumes BACK from a
+  controller (many map B or select to it), so it does not quit the game.
+  Touch, keyboards, the system BACK, HOME and volume keys pass through.
+- `id` is the Android device id: sparse, stable while the pad stays
+  connected. The name is `InputDevice.getName()`, the `guid` a hash of
+  `InputDevice.getDescriptor()`, and the type is guessed from the name. A
+  few pads route their right stick or triggers to other axes; a small quirk
+  table and a trigger-axis detector handle the common ones.
+
+The C file needs the NDK headers, so the game compiles it:
+[`plugin.hook.zig`](plugin.hook.zig) adds it to Android builds, with
+`-landroid -llog`. In a game, the assembler gives the plugin the game's own
+labelle-core, so the listener lands in the list the backend dispatches.
+Standalone, `build.zig` fetches labelle-core 3.1.0 for Android targets only.
+
 ## Develop
 
 Zig 0.17.1.
@@ -158,11 +192,13 @@ Zig 0.17.1.
 ```sh
 zig build test --summary all            # unit + API tests on the host
 zig build check -Dtarget=x86_64-windows # compile the tests and probe for another target
+zig build check -Dtarget=aarch64-linux-android -Dandroid_ndk=$ANDROID_NDK_HOME # also the JNI glue
 sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
 zig build probe && zig-out/bin/evdev-probe # Windows: watch XInput pads for 16 s
 python tools/xinput_feeder.py           # Windows: virtual pads for the probe (ViGEmBus + vgamepad)
 ```
 
 CI runs the tests on Linux, macOS and Windows, the compile check for Linux
-(glibc, musl, Android), Windows and macOS targets, and the uinput runtime
-check on Linux.
+(glibc, musl, Android, with the JNI glue against the runner's NDK), Windows
+and macOS targets, and the uinput runtime check on Linux. Nothing runs the
+Android source on a device or an emulator yet.
