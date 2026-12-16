@@ -515,6 +515,15 @@ fn freeSlot() ?usize {
     return null;
 }
 
+/// Read a controller's profile, name and category into its slot.
+fn identify(prov: Provider, h: Handle, p: *Pad) void {
+    var info: Info = .{};
+    prov.info(h, &info);
+    p.class = classify(info.profile);
+    p.type_hint = typeHintFor(&info);
+    p.name_len = copyInto(&p.name, info.nameSlice());
+}
+
 /// Diff `+[GCController controllers]` against the tracked pads, and with
 /// `sample` read every tracked pad's elements. Updates `connected`,
 /// `handle`, identity and `raw` only; `update()` derives the state.
@@ -542,6 +551,9 @@ fn refresh(sample: bool) void {
     for (listed) |h| {
         if (slotOf(h)) |i| {
             prov.release(h); // already holds one
+            // A profile can attach just after the controller is listed:
+            // until one shows up, ask again on every refresh.
+            if (pads[i].class == .unknown) identify(prov, h, &pads[i]);
             if (sample) prov.read(h, &pads[i].raw);
             continue;
         }
@@ -550,13 +562,9 @@ fn refresh(sample: bool) void {
             continue;
         };
         const p = &pads[i];
-        var info: Info = .{};
-        prov.info(h, &info);
+        identify(prov, h, p);
         p.handle = h;
         p.connected = true;
-        p.class = classify(info.profile);
-        p.type_hint = typeHintFor(&info);
-        p.name_len = copyInto(&p.name, info.nameSlice());
         p.raw = .{};
         if (sample) prov.read(h, &p.raw);
         bumpPending(p);
@@ -850,6 +858,31 @@ test "apple_gc: the Siri Remote is a dpad_remote and reads through the micro pro
     try testing.expect(isButtonPressed(0, btn(.right_face_down)));
     try testing.expect(isButtonDown(0, btn(.left_face_up)));
     try testing.expectEqual(@as(f32, -1), axisValue(0, ax(.left_y)));
+}
+
+test "apple_gc: a profile that attaches after the connect is picked up" {
+    Fake.install();
+    defer deinit();
+
+    Fake.present[0] = true;
+    Fake.profile[0] = .none;
+    Fake.names[0] = "Xbox Wireless Controller";
+    var descs: [4]GamepadDescription = undefined;
+    try testing.expectEqual(@as(usize, 1), describe(&descs));
+    try testing.expectEqual(SourceClass.unknown, descs[0].source_class);
+
+    // The extended profile shows up before the connect is drained: the
+    // event already carries it.
+    Fake.profile[0] = .extended;
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(SourceClass.gamepad, evs[0].source_class);
+    try testing.expectEqual(TypeHint.xbox, evs[0].type_hint);
+
+    // A known profile is not read again.
+    Fake.profile[0] = .micro;
+    try testing.expectEqual(@as(usize, 1), describe(&descs));
+    try testing.expectEqual(SourceClass.gamepad, descs[0].source_class);
 }
 
 test "apple_gc: several pads take the lowest free slots, freed after the disconnect is delivered" {
