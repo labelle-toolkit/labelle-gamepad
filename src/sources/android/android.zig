@@ -158,10 +158,13 @@ pub const KeyRoute = enum {
     consume,
 };
 
-/// What the listener does with a KEY event.
-pub fn routeKey(source: i32, keycode: i32, action: i32) KeyRoute {
+/// What the listener does with a KEY event. `registered` is true when the
+/// event's device id is a connected pad in the hotplug registry: BACK is
+/// consumed only then, so a combo device whose keys carry the GAMEPAD source
+/// bit (some TV remotes, keyboard-gamepads) keeps the system BACK.
+pub fn routeKey(source: i32, keycode: i32, action: i32, registered: bool) KeyRoute {
     if (!fromPad(source)) return .pass;
-    if (keycode == AKEYCODE_BACK) return .consume;
+    if (keycode == AKEYCODE_BACK) return if (registered) .consume else .pass;
     if (state.keycodeToButton(keycode) == null) return .pass; // HOME, volume, …
     return switch (action) {
         AKEY_EVENT_ACTION_DOWN => .press,
@@ -246,9 +249,19 @@ fn live(p: *const Pad) bool {
     return p.connected and p.reported;
 }
 
+/// True when `device_id` is a connected pad in the registry.
+fn isRegistered(device_id: i32) bool {
+    lock.lock();
+    defer lock.unlock();
+    const p = findLocked(device_id) orelse return false;
+    return p.connected;
+}
+
 /// The JNI glue found a gamepad/joystick device (`device_added`). Any
 /// thread. Re-reporting a connected device refreshes its identity only.
-pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descriptor: []const u8) void {
+/// Returns false when every record is taken: the glue then does not mark the
+/// device as known, so its next re-enumeration offers it again.
+pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descriptor: []const u8) bool {
     {
         lock.lock();
         defer lock.unlock();
@@ -262,8 +275,8 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
             break :blk null;
         } orelse {
             if (!builtin.is_test)
-                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored", .{ MAX_PADS, device_id });
-            return;
+                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+            return false;
         };
         p.setName(name_text);
         p.guid = descriptorGuid(descriptor);
@@ -272,6 +285,7 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
         p.toggle(true);
     }
     state.setDeviceQuirkByName(device_id, name_text);
+    return true;
 }
 
 /// The JNI glue lost a device (`device_removed`). Any thread.
@@ -328,8 +342,8 @@ fn deviceAddedC(
     name_len: usize,
     descriptor_ptr: [*]const u8,
     descriptor_len: usize,
-) callconv(.c) void {
-    deviceAdded(device_id, sources, name_ptr[0..name_len], descriptor_ptr[0..descriptor_len]);
+) callconv(.c) c_int {
+    return @intFromBool(deviceAdded(device_id, sources, name_ptr[0..name_len], descriptor_ptr[0..descriptor_len]));
 }
 
 fn deviceRemovedC(device_id: i32) callconv(.c) void {
@@ -344,7 +358,7 @@ fn onInputEvent(event: *core_android.AInputEvent) bool {
     const device_id = ndk.AInputEvent_getDeviceId(event);
     if (etype == AINPUT_EVENT_TYPE_KEY) {
         const keycode = ndk.AKeyEvent_getKeyCode(event);
-        switch (routeKey(source, keycode, ndk.AKeyEvent_getAction(event))) {
+        switch (routeKey(source, keycode, ndk.AKeyEvent_getAction(event), isRegistered(device_id))) {
             .pass => return false,
             .press => state.applyKey(device_id, keycode, true),
             .release => state.applyKey(device_id, keycode, false),
@@ -581,16 +595,18 @@ test "android: descriptorGuid is stable and distinguishes devices" {
 }
 
 test "android: key routing takes controller buttons and BACK, passes the rest" {
-    try testing.expectEqual(KeyRoute.press, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN));
-    try testing.expectEqual(KeyRoute.release, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_UP));
-    try testing.expectEqual(KeyRoute.consume, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, 2)); // ACTION_MULTIPLE
+    try testing.expectEqual(KeyRoute.press, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN, true));
+    try testing.expectEqual(KeyRoute.release, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_UP, true));
+    try testing.expectEqual(KeyRoute.consume, routeKey(PAD_SOURCES, AKEYCODE_BUTTON_A, 2, true)); // ACTION_MULTIPLE
     // BACK from a pad would quit the activity: consumed, no button.
-    try testing.expectEqual(KeyRoute.consume, routeKey(SOURCE_GAMEPAD, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN));
+    try testing.expectEqual(KeyRoute.consume, routeKey(SOURCE_GAMEPAD, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, true));
+    // …but only from a registered pad: a combo device keeps the system BACK.
+    try testing.expectEqual(KeyRoute.pass, routeKey(SOURCE_GAMEPAD, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, false));
     // The system BACK and keyboard keys stay with the backend.
-    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN));
-    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN));
+    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BACK, AKEY_EVENT_ACTION_DOWN, true));
+    try testing.expectEqual(KeyRoute.pass, routeKey(0x00000101, AKEYCODE_BUTTON_A, AKEY_EVENT_ACTION_DOWN, false));
     // Unmapped keys from a pad (volume, HOME) pass through.
-    try testing.expectEqual(KeyRoute.pass, routeKey(PAD_SOURCES, AKEYCODE_VOLUME_UP, AKEY_EVENT_ACTION_DOWN));
+    try testing.expectEqual(KeyRoute.pass, routeKey(PAD_SOURCES, AKEYCODE_VOLUME_UP, AKEY_EVENT_ACTION_DOWN, true));
 }
 
 test "android: motion routing takes joystick axes only" {
@@ -612,7 +628,7 @@ test "android: connect and disconnect become events, with edge-ack" {
     fresh();
     defer deinit();
 
-    deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
+    _ = deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
     var evs: [4]GamepadEvent = undefined;
     // No room: the edge is not lost, it re-fires on the next drain.
     try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
@@ -628,7 +644,7 @@ test "android: connect and disconnect become events, with edge-ack" {
     try testing.expectEqual(@as(usize, 0), pollEvents(&evs)); // delivered once
 
     // Re-reporting a connected pad is not a new connect.
-    deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
+    _ = deviceAdded(9, PAD_SOURCES, "Xbox Wireless Controller", "desc-9");
     try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
 
     var descs: [4]GamepadDescription = undefined;
@@ -648,7 +664,7 @@ test "android: a quick plug and unplug still yields both events, in order" {
     defer deinit();
 
     var evs: [4]GamepadEvent = undefined;
-    deviceAdded(4, PAD_SOURCES, "Pad", "d4");
+    _ = deviceAdded(4, PAD_SOURCES, "Pad", "d4");
     deviceRemoved(4);
     // Room for one: the connect comes first, the disconnect waits.
     try testing.expectEqual(@as(usize, 1), pollEvents(evs[0..1]));
@@ -659,7 +675,7 @@ test "android: a quick plug and unplug still yields both events, in order" {
     try testing.expect(!isAvailable(4));
 
     // Both edges in one drain.
-    deviceAdded(4, PAD_SOURCES, "Pad", "d4");
+    _ = deviceAdded(4, PAD_SOURCES, "Pad", "d4");
     deviceRemoved(4);
     try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
     try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
@@ -670,7 +686,7 @@ test "android: input reads idle until the connect is delivered, then a held butt
     fresh();
     defer deinit();
 
-    deviceAdded(3, PAD_SOURCES, "Generic USB Gamepad", "d3");
+    _ = deviceAdded(3, PAD_SOURCES, "Generic USB Gamepad", "d3");
     state.applyKey(3, AKEYCODE_BUTTON_A, true);
     var axes: [state.FORWARDED_AXIS_COUNT]f32 = @splat(0);
     axes[state.FA_X] = 1;
@@ -712,7 +728,7 @@ test "android: a disconnected pad reads idle and its state is dropped" {
     fresh();
     defer deinit();
 
-    deviceAdded(2, PAD_SOURCES, "Pad", "d2");
+    _ = deviceAdded(2, PAD_SOURCES, "Pad", "d2");
     _ = drain();
     state.applyKey(2, AKEYCODE_BUTTON_A, true);
     update();
@@ -729,14 +745,74 @@ test "android: more pads than records are ignored, freed records are reused" {
     fresh();
     defer deinit();
 
-    for (0..MAX_PADS + 1) |i| deviceAdded(@intCast(100 + i), PAD_SOURCES, "Pad", "d");
+    for (0..MAX_PADS + 1) |i| _ = deviceAdded(@intCast(100 + i), PAD_SOURCES, "Pad", "d");
     var evs: [MAX_PADS + 2]GamepadEvent = undefined;
     try testing.expectEqual(@as(usize, MAX_PADS), pollEvents(&evs));
     try testing.expect(!isAvailable(100 + MAX_PADS));
 
     deviceRemoved(100);
     try testing.expectEqual(@as(usize, 1), pollEvents(&evs)); // frees the record
-    deviceAdded(200, PAD_SOURCES, "Pad", "d");
+    _ = deviceAdded(200, PAD_SOURCES, "Pad", "d");
     try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
     try testing.expect(isAvailable(200));
+}
+
+test "android: late input after removal does not leak state records" {
+    fresh();
+    defer deinit();
+
+    // MAX_PADS pads come and go; Android delivers a trailing key-up and
+    // motion for each after its removal callback.
+    var axes: [state.FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[state.FA_X] = 0.5;
+    for (0..MAX_PADS) |i| {
+        const id: i32 = @intCast(300 + i);
+        _ = deviceAdded(id, PAD_SOURCES, "Pad", "d");
+        state.applyKey(id, AKEYCODE_BUTTON_A, true);
+        deviceRemoved(id);
+        state.applyKey(id, AKEYCODE_BUTTON_A, false);
+        state.applyMotion(id, axes);
+    }
+    _ = drain();
+
+    // A new pad still reads its input.
+    _ = deviceAdded(400, PAD_SOURCES, "Pad", "d400");
+    _ = drain();
+    state.applyKey(400, AKEYCODE_BUTTON_A, true);
+    update();
+    try testing.expect(isAvailable(400));
+    try testing.expect(isButtonDown(400, btn(.right_face_down)));
+}
+
+test "android: a 9th pad's input does not take a record, and it is accepted later" {
+    fresh();
+    defer deinit();
+
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(500 + i), PAD_SOURCES, "Pad", "d"));
+    _ = drain();
+    // The 9th pad is refused (the glue will offer it again), its input dropped.
+    try testing.expect(!deviceAdded(600, PAD_SOURCES, "Ninth", "d600"));
+    state.applyKey(600, AKEYCODE_BUTTON_A, true);
+
+    // One pad leaves; the 9th pad keeps sending input meanwhile.
+    deviceRemoved(500);
+    _ = drain();
+    state.applyKey(600, AKEYCODE_BUTTON_A, false);
+    state.applyKey(600, AKEYCODE_BUTTON_A, true);
+    try testing.expect(!state.connected(600));
+
+    // A newly plugged pad takes the free record and reads input.
+    try testing.expect(deviceAdded(700, PAD_SOURCES, "Pad", "d700"));
+    _ = drain();
+    state.applyKey(700, AKEYCODE_BUTTON_A, true);
+    update();
+    try testing.expect(isButtonDown(700, btn(.right_face_down)));
+
+    // The 9th pad, offered again once a record is free, is accepted.
+    deviceRemoved(501);
+    _ = drain();
+    try testing.expect(deviceAdded(600, PAD_SOURCES, "Ninth", "d600"));
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqualStrings("Ninth", evs[0].nameSlice());
 }

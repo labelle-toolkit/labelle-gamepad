@@ -402,16 +402,19 @@ const Table = struct {
 
 var table: Table = .{};
 
-// ── Quirk registration from the hotplug registry ───────────────────────────
+// ── Records follow the hotplug registry ────────────────────────────────────
 //
-// The hotplug registry (`android.zig`) knows the device name;
-// `applyKey`/`applyMotion` only get a device id. The registry calls
-// `setDeviceQuirkByName` when a pad connects, so the quirk is seeded before
-// any input arrives. A device seen only through input keeps the default
-// quirk, still correct for the common case.
+// A record exists only between a connect and a disconnect reported by the
+// hotplug registry (`android.zig`): `setDeviceQuirkByName` (on connect) is
+// the only allocator, `removeDevice` (on disconnect) frees it. Input for any
+// other device id is dropped: trailing key-ups and motion that Android sends
+// after a removal, input from a pad the registry had no room for, or from a
+// device the enumeration never saw. If input could allocate, such ids would
+// fill the table with records nothing ever frees, and every later pad would
+// read idle even though its connect was emitted.
 
-/// Set (or refresh) the axis-routing quirk for a device id, derived from its
-/// `InputDevice.getName()`. Allocates the record if it does not exist yet.
+/// Register a connected device (or refresh it) and set its axis-routing
+/// quirk from `InputDevice.getName()`. The only call that allocates a record.
 pub fn setDeviceQuirkByName(device_id: i32, name: []const u8) void {
     table.mutex.lock();
     defer table.mutex.unlock();
@@ -430,12 +433,12 @@ pub fn removeDevice(device_id: i32) void {
 
 // ── Event ingestion (called from the input listener) ─────────────────────────
 
-/// Apply a forwarded KEY event.
+/// Apply a forwarded KEY event. Dropped unless `device_id` is connected.
 pub fn applyKey(device_id: i32, keycode: i32, down: bool) void {
     const btn = keycodeToButton(keycode) orelse return;
     table.mutex.lock();
     defer table.mutex.unlock();
-    if (table.findOrAlloc(device_id)) |d| {
+    if (table.find(device_id)) |d| {
         if (btn < MAX_BUTTONS) {
             d.key_down[btn] = down;
             d.recompute();
@@ -444,10 +447,11 @@ pub fn applyKey(device_id: i32, keycode: i32, down: bool) void {
 }
 
 /// Apply a forwarded MOTION (axis snapshot) event. `axes` is indexed by FA_*.
+/// Dropped unless `device_id` is connected.
 pub fn applyMotion(device_id: i32, axes: [FORWARDED_AXIS_COUNT]f32) void {
     table.mutex.lock();
     defer table.mutex.unlock();
-    if (table.findOrAlloc(device_id)) |d| {
+    if (table.find(device_id)) |d| {
         d.forwarded_axis = axes;
         d.observeTriggerRouting();
         d.recompute();
@@ -576,8 +580,9 @@ test "state: key apply, query, edge detection, and removal" {
     const uid: u32 = @bitCast(id);
 
     try std.testing.expect(!connected(uid));
-    applyKey(id, AKEYCODE_BUTTON_A, true);
+    setDeviceQuirkByName(id, "Pad"); // connect
     try std.testing.expect(connected(uid));
+    applyKey(id, AKEYCODE_BUTTON_A, true);
     try std.testing.expect(buttonDown(uid, BTN_RIGHT_FACE_DOWN));
 
     try std.testing.expect(snapshot(uid).buttons[BTN_RIGHT_FACE_DOWN]);
@@ -640,6 +645,7 @@ test "state: trigger routing stays on the quirk when LTRIGGER/RTRIGGER are real"
     table = .{};
     const id: i32 = 11;
     const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
     // Default quirk (unknown name) → ltrigger_rtrigger.
     var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
     axes[FA_LTRIGGER] = 0.9;
@@ -678,6 +684,7 @@ test "state: hat axis synthesizes dpad buttons" {
     table = .{};
     const id: i32 = 9;
     const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
 
     var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
     // Hat pushed up-left (X = -1, Y = -1).
@@ -712,6 +719,7 @@ test "state: hat motion does not clobber a keycode dpad press (and vice-versa)" 
     table = .{};
     const id: i32 = 3;
     const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
 
     // Dpad-up via keycode (pads that report dpad as AKEYCODE_DPAD_*).
     applyKey(id, AKEYCODE_DPAD_UP, true);
@@ -738,6 +746,7 @@ test "snapshot: a press released before the frame still reads down once" {
     table = .{};
     const id: i32 = 5;
     const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
     applyKey(id, AKEYCODE_BUTTON_A, true);
     applyKey(id, AKEYCODE_BUTTON_A, false);
     try std.testing.expect(!buttonDown(uid, BTN_RIGHT_FACE_DOWN));
@@ -754,6 +763,7 @@ test "snapshot: canonical axes and the trigger_2 threshold" {
     table = .{};
     const id: i32 = 6;
     const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
     var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
     axes[FA_X] = -1;
     axes[FA_Y] = 0.5;
@@ -779,7 +789,37 @@ test "snapshot: canonical axes and the trigger_2 threshold" {
 
 test "reset forgets every device" {
     table = .{};
-    applyKey(1, AKEYCODE_BUTTON_A, true);
+    setDeviceQuirkByName(1, "Pad");
     reset();
     try std.testing.expect(!connected(1));
+}
+
+test "input never allocates: a late event after removal leaves no record" {
+    table = .{};
+    const id: i32 = 12;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad");
+    applyKey(id, AKEYCODE_BUTTON_A, true);
+    removeDevice(id);
+    // Android's trailing key-up and motion after the removal callback.
+    applyKey(id, AKEYCODE_BUTTON_A, false);
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_X] = 0.5;
+    applyMotion(id, axes);
+    try std.testing.expect(!connected(uid));
+}
+
+test "input never allocates: unknown ids cannot fill the table" {
+    table = .{};
+    // Input from MAX_DEVICES + 1 ids nobody connected (gone pads, a pad the
+    // registry had no room for)…
+    var i: i32 = 0;
+    while (i < MAX_DEVICES + 1) : (i += 1) {
+        applyKey(1000 + i, AKEYCODE_BUTTON_A, true);
+        try std.testing.expect(!connected(@bitCast(1000 + i)));
+    }
+    // …and a pad that connects afterwards still gets a record and reads input.
+    setDeviceQuirkByName(7, "Pad");
+    applyKey(7, AKEYCODE_BUTTON_A, true);
+    try std.testing.expect(buttonDown(7, BTN_RIGHT_FACE_DOWN));
 }

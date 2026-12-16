@@ -62,6 +62,7 @@
 #include <jni.h>
 #include <android/native_activity.h>
 #include <android/input.h>
+#include <pthread.h>
 #include <string.h>
 
 // ── Callbacks implemented in Zig (android.zig `export`s) ───────────────────
@@ -73,7 +74,10 @@
 // declares the plugin, but the Zig side only exists when the Android source is
 // compiled in (not with `.source = .none`). Then nothing calls into this file
 // and the unresolved weak references stay NULL instead of failing the link.
-extern void labelle_gamepad_android_device_added(int device_id, int sources,
+//
+// `added` returns 0 when the Zig side has no free record for the pad. The id
+// is then NOT marked known, so the next re-enumeration offers it again.
+extern int labelle_gamepad_android_device_added(int device_id, int sources,
                                                  const char *name_ptr, size_t name_len,
                                                  const char *descriptor_ptr,
                                                  size_t descriptor_len)
@@ -205,14 +209,17 @@ static int probe_and_emit_add(JNIEnv *env, jint device_id) {
     const char *desc = jdesc ? (*env)->GetStringUTFChars(env, jdesc, NULL) : NULL;
 
     // Registers the pad and seeds its axis-routing quirk from the name (#250).
+    // Refused (no free record): leave it unknown so a later poll retries it.
+    int accepted = 1;
     if (labelle_gamepad_android_device_added) {
-        labelle_gamepad_android_device_added(
+        accepted = labelle_gamepad_android_device_added(
             (int)device_id, (int)sources,
             name ? name : "", name ? strlen(name) : 0,
             desc ? desc : "", desc ? strlen(desc) : 0);
     }
-
-    lbl_add_known(device_id);
+    if (accepted) {
+        lbl_add_known(device_id);
+    }
 
     if (name) (*env)->ReleaseStringUTFChars(env, jname, name);
     if (desc) (*env)->ReleaseStringUTFChars(env, jdesc, desc);
@@ -269,19 +276,73 @@ lbl_native_on_device_changed(
     }
 }
 
+// ── Thread attachment ───────────────────────────────────────────────────────
+// The game thread (native_app_glue's android_main pthread) is not a Java
+// thread: lbl_get_env attaches it to the VM. A thread this file attached must
+// be detached again before it exits, or ART aborts ("Native thread exiting
+// without having called DetachCurrentThread") and leaves a tombstone on quit
+// or activity recreation. Two paths detach it:
+//   * labelle_gamepad_android_shutdown, when it runs on the attached thread;
+//   * a pthread key destructor, when the thread exits without shutdown.
+// The key's value is the JavaVM the thread was attached to; NULL (the
+// default) means "not attached by us", so threads that were already Java
+// threads, or that shutdown already detached, are left alone.
+static pthread_key_t g_attach_key;
+static pthread_once_t g_attach_key_once = PTHREAD_ONCE_INIT;
+static int g_attach_key_ok = 0;
+
+static void lbl_detach_on_thread_exit(void *value) {
+    JavaVM *vm = (JavaVM *)value;
+    if (vm != NULL) {
+        (*vm)->DetachCurrentThread(vm);
+    }
+}
+
+static void lbl_create_attach_key(void) {
+    g_attach_key_ok = pthread_key_create(&g_attach_key, lbl_detach_on_thread_exit) == 0;
+}
+
+// Detach the calling thread if lbl_get_env attached it. Must run with no
+// local references or Java frames of ours left on this thread.
+static void lbl_detach_if_attached(void) {
+    if (!g_attach_key_ok) {
+        return;
+    }
+    JavaVM *vm = (JavaVM *)pthread_getspecific(g_attach_key);
+    if (vm != NULL) {
+        pthread_setspecific(g_attach_key, NULL);
+        (*vm)->DetachCurrentThread(vm);
+    }
+}
+
 // Obtain a JNIEnv valid on the CURRENT thread. A backend may run init / the
 // frame loop on its own thread, where the activity's stored env is INVALID —
 // using it makes every JNI call silently fail (labelle-engine#261). Attach to
-// the VM to get a thread-correct env.
+// the VM to get a thread-correct env, and remember to detach it (above).
+// Returns NULL when the thread cannot be attached.
 static JNIEnv *lbl_get_env(void) {
     if (g_vm == NULL) {
         return NULL;
     }
     JNIEnv *env = NULL;
     jint rc = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
-    if (rc == JNI_EDETACHED) {
-        (*g_vm)->AttachCurrentThread(g_vm, &env, NULL);
+    if (rc == JNI_OK) {
+        return env;
     }
+    if (rc != JNI_EDETACHED) {
+        return NULL;
+    }
+    pthread_once(&g_attach_key_once, lbl_create_attach_key);
+    if (!g_attach_key_ok) {
+        // Without the key nothing could detach this thread on exit: do not
+        // attach it at all (no hotplug beats an abort on quit).
+        return NULL;
+    }
+    env = NULL;
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK || env == NULL) {
+        return NULL;
+    }
+    pthread_setspecific(g_attach_key, g_vm);
     return env;
 }
 
@@ -520,12 +581,10 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
     g_vm = activity->vm;
 
     // Attach the current thread to the VM to obtain a JNIEnv valid HERE (see
-    // lbl_get_env / labelle-engine#261); fall back to the stored env only if
-    // attach somehow fails (harmless on a single-threaded config).
+    // lbl_get_env / labelle-engine#261). There is no fallback to
+    // `activity->env`: that env belongs to the main (UI) thread and must never
+    // be used from the game thread.
     JNIEnv *env = lbl_get_env();
-    if (env == NULL) {
-        env = activity->env; // last-ditch fallback
-    }
     if (env == NULL) {
         return;
     }
@@ -625,14 +684,22 @@ int labelle_gamepad_android_listener_active(void) {
     return g_listener_active;
 }
 
+static void shutdown_with_env(JNIEnv *env);
+
 void labelle_gamepad_android_shutdown(void) {
     if (g_vm == NULL) {
         return;
     }
     JNIEnv *env = NULL;
-    if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || env == NULL) {
-        return;
+    if ((*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env != NULL) {
+        shutdown_with_env(env);
     }
+    // Last JNI use from this thread: detach it if lbl_get_env attached it.
+    lbl_detach_if_attached();
+    g_vm = NULL;
+}
+
+static void shutdown_with_env(JNIEnv *env) {
     if (g_listener_active && g_input_manager && g_listener) {
         jclass im_cls = (*env)->GetObjectClass(env, g_input_manager);
         jmethodID mid_unreg = im_cls
