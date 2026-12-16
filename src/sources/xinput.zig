@@ -245,6 +245,7 @@ pub fn deinit() void {
     pads = @splat(.{});
     now_fn = &systemNowNs;
     initialized = false;
+    polled_since_update = false;
 }
 
 /// Sample every connected slot and probe the empty slots that are due.
@@ -269,6 +270,10 @@ fn refresh() void {
     }
 }
 
+/// True from a `pollEvents` until the next `update`, which then reuses
+/// that refresh instead of pumping again (#26).
+var polled_since_update: bool = false;
+
 /// Drain hotplug edges: every undelivered transition of every slot, in
 /// order. A slot's delivered state advances only when its event fits in
 /// `out`, so an edge that doesn't fit re-fires next call; a pad that
@@ -276,6 +281,7 @@ fn refresh() void {
 pub fn pollEvents(out: []GamepadEvent) usize {
     if (!initialized) init();
     refresh();
+    polled_since_update = true;
     var written: usize = 0;
     for (&pads, 0..) |*p, i| {
         while (p.pending > 0) : (p.pending -= 1) {
@@ -329,7 +335,11 @@ pub fn describe(out: []GamepadDescription) usize {
 pub fn update() void {
     if (!initialized) init();
     for (&pads) |*p| p.prev_buttons = p.cur_buttons;
-    refresh();
+    // The driver drains `pollEvents` right before `update`, so one refresh
+    // per frame is enough (#26): reuse it, and refresh here only when the
+    // game calls `update` without a drain.
+    if (!polled_since_update) refresh();
+    polled_since_update = false;
     for (&pads) |*p| {
         const raw: XINPUT_GAMEPAD = if (live(p)) p.raw else .{};
         p.cur_buttons = buttonsFrom(raw);
@@ -410,6 +420,28 @@ fn btn(b: Button) u32 {
 
 fn ax(a: Axis) u32 {
     return mapping.axisCode(a);
+}
+
+test "xinput: a drain then an update sample each pad once per frame (#26)" {
+    Fake.install();
+    defer deinit();
+
+    Fake.present[0] = true;
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+    try testing.expect(isAvailable(0));
+
+    // A frame as the driver runs it: one pollEvents, then update.
+    Fake.state[0].wButtons = XINPUT_GAMEPAD_A;
+    const before = Fake.calls[0];
+    try testing.expectEqual(@as(usize, 0), drain());
+    update();
+    try testing.expectEqual(before + 1, Fake.calls[0]);
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+
+    // An update with no drain before it still samples.
+    update();
+    try testing.expectEqual(before + 2, Fake.calls[0]);
 }
 
 test "xinput: every button bit maps to its canonical button" {

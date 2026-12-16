@@ -380,6 +380,7 @@ pub fn deinit() void {
     pads = @splat(.{});
     started = false;
     initialized = false;
+    polled_since_update = false;
 }
 
 /// The RawInput joystick driver is turned off when SDL's video event loop
@@ -451,12 +452,17 @@ fn refresh() void {
     }
 }
 
+/// True from a `pollEvents` until the next `update`, which then reuses
+/// that refresh instead of pumping again (#26).
+var polled_since_update: bool = false;
+
 /// Drain hotplug edges: every undelivered transition of every slot, in
 /// order. A slot's delivered state advances only when its event fits in
 /// `out`, so an edge that doesn't fit re-fires next call.
 pub fn pollEvents(out: []GamepadEvent) usize {
     if (!initialized) init();
     refresh();
+    polled_since_update = true;
     var written: usize = 0;
     for (&pads, 0..) |*p, i| {
         while (p.pending > 0) : (p.pending -= 1) {
@@ -508,7 +514,11 @@ pub fn describe(out: []GamepadDescription) usize {
 pub fn update() void {
     if (!initialized) init();
     for (&pads) |*p| p.prev_buttons = p.cur_buttons;
-    refresh();
+    // The driver drains `pollEvents` right before `update`, so one refresh
+    // per frame is enough (#26): reuse it, and refresh here only when the
+    // game calls `update` without a drain.
+    if (!polled_since_update) refresh();
+    polled_since_update = false;
     for (&pads) |*p| {
         p.cur_buttons = @splat(false);
         p.axes = @splat(0);
@@ -578,6 +588,7 @@ const Fake = struct {
     var next_id: i32 = 0;
     var open_count: i32 = 0;
     var flushes: u32 = 0;
+    var gc_updates: u32 = 0;
     var video: bool = false;
     var hint: [2]u8 = .{ 0, 0 };
     var labels_hint: u8 = 0;
@@ -626,7 +637,9 @@ const Fake = struct {
     fn flush(_: u32, _: u32) callconv(.c) void {
         flushes += 1;
     }
-    fn gcUpdate() callconv(.c) void {}
+    fn gcUpdate() callconv(.c) void {
+        gc_updates += 1;
+    }
     fn numJoysticks() callconv(.c) c_int {
         var n: c_int = 0;
         for (devices) |d| n += @intFromBool(d.present);
@@ -672,6 +685,7 @@ const Fake = struct {
         next_id = 0;
         open_count = 0;
         flushes = 0;
+        gc_updates = 0;
         video = with_video;
         hint = .{ 0, 0 };
         labels_hint = 0;
@@ -737,6 +751,28 @@ test "sdl2: macOS loads the bundled SDL2 first and never a cwd-relative path" {
         if (std.mem.startsWith(u8, n, "/usr/local/lib/")) homebrew_intel = true;
     }
     try testing.expect(homebrew_arm and homebrew_intel);
+}
+
+test "sdl2: a drain then an update pump SDL once per frame (#26)" {
+    Fake.install();
+    defer deinit();
+
+    const pad = Fake.plug("Pad");
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+    try testing.expect(isAvailable(0));
+
+    // A frame as the driver runs it: one pollEvents, then update.
+    pad.buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    const before = Fake.gc_updates;
+    try testing.expectEqual(@as(usize, 0), drain());
+    update();
+    try testing.expectEqual(before + 1, Fake.gc_updates);
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+
+    // An update with no drain before it still pumps.
+    update();
+    try testing.expectEqual(before + 2, Fake.gc_updates);
 }
 
 test "sdl2: every SDL button maps to its physical canonical button" {
@@ -875,6 +911,7 @@ test "sdl2: a pad in a reused slot reads idle until both pending edges are deliv
     var full: [MAX_PADS]*Fake.Device = undefined;
     for (&full) |*d| d.* = Fake.plug("Pad");
     try testing.expectEqual(@as(usize, MAX_PADS), drain());
+    update(); // end the frame: the next update samples on its own
 
     // Every slot is taken: unplug slot 3's pad and plug a new one before
     // the drain, so the new pad reuses slot 3 with its disconnect pending.
