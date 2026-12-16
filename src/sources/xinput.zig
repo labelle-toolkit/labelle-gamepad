@@ -337,9 +337,11 @@ pub fn update() void {
     }
 }
 
-/// Connected now, and its connect delivered.
+/// Connected now, and every edge of the slot delivered: a pad unplugged
+/// and plugged back between two drains (a disconnect and a connect both
+/// pending) reads idle until the game has received both.
 fn live(p: *const Pad) bool {
-    return p.connected and p.reported;
+    return p.connected and p.reported and p.pending == 0;
 }
 
 pub fn isAvailable(slot: u32) bool {
@@ -543,6 +545,35 @@ test "xinput: a pad found by update() reads idle until its connect is delivered"
     try testing.expect(isAvailable(1));
     try testing.expect(isButtonPressed(1, btn(.right_face_down)));
     try testing.expectEqual(@as(f32, 1), axisValue(1, ax(.left_x)));
+}
+
+test "xinput: a pad re-plugged between two drains reads idle until both edges are delivered" {
+    Fake.install();
+    defer deinit();
+
+    Fake.present[0] = true;
+    _ = drain();
+    update();
+    try testing.expect(isAvailable(0));
+
+    // Unplug and plug back before the next drain.
+    Fake.present[0] = false;
+    update(); // disconnect seen
+    Fake.present[0] = true;
+    Fake.state[0] = .{ .wButtons = XINPUT_GAMEPAD_A, .sThumbLX = 32767 };
+    Fake.now += EMPTY_SLOT_PROBE_INTERVAL_NS;
+    update(); // connect seen: reported is still true, two edges pending
+    try testing.expect(!isAvailable(0));
+    try testing.expect(!isButtonDown(0, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, ax(.left_x)));
+
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[1].kind);
+    update();
+    try testing.expect(isAvailable(0));
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
 }
 
 test "xinput: empty slots are probed at most once per interval" {
