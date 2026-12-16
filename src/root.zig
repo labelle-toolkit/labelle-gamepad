@@ -156,7 +156,11 @@ pub const players = struct {
     }
 
     /// Opt-in: pause the game on a real `player_controller_lost`, resume
-    /// when every player has a controller again. Off by default.
+    /// when no player is waiting any more (the pad came back, or
+    /// `assign`/`unassign` resolved the player). Only a pause the plugin
+    /// started is ever lifted. Needs a game with both `setPaused` and
+    /// `isPaused` (the engine's `Game` has both); otherwise a no-op.
+    /// Off by default.
     pub fn setAutoPauseOnLost(enabled: bool) void {
         state.auto_pause_on_lost = enabled;
     }

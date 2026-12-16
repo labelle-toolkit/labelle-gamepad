@@ -195,9 +195,14 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
                         emit(game, "gamepad__player_controller_lost", .{ .player = p.player });
                         // Pause only a running game, and remember that we
                         // did: a pause the game already had is not ours.
-                        if (self.auto_pause_on_lost and !self.auto_paused and !isPaused(game)) {
-                            setPaused(game, true);
-                            self.auto_paused = true;
+                        // Needs both `setPaused` and `isPaused`: without the
+                        // accessor a manual pause can't be told apart, so
+                        // auto-pause stays off rather than risk lifting it.
+                        if (comptime canAutoPause(@TypeOf(game))) {
+                            if (self.auto_pause_on_lost and !self.auto_paused and !isPaused(game)) {
+                                setPaused(game, true);
+                                self.auto_paused = true;
+                            }
                         }
                     },
                     .player_controller_restored => |p| {
@@ -205,15 +210,30 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
                             .player = p.player,
                             .controller_id = p.controller_id,
                         });
-                        // Resume only once NO player is still waiting: with
-                        // several lost pads the game stays paused until the
-                        // last one is back.
-                        if (self.auto_paused and !self.anyPlayerWaiting()) {
-                            setPaused(game, false);
-                            self.auto_paused = false;
-                        }
                     },
                 }
+            }
+            self.reconcileAutoPause(game);
+        }
+
+        /// Lift the driver's own pause once NO player is still waiting: with
+        /// several lost pads the game stays paused until the last one is
+        /// back. Checked after every drain, not only on
+        /// `player_controller_restored`, because `players.assign` (a
+        /// replacement pad) and `players.unassign` also end the wait without
+        /// a restored event. If the game already resumed itself, the pause
+        /// is no longer ours: forget it, so a later pause menu is never
+        /// lifted by a reconnect.
+        fn reconcileAutoPause(self: *Self, game: anytype) void {
+            if (!self.auto_paused) return;
+            if (comptime !canAutoPause(@TypeOf(game))) return;
+            if (!isPaused(game)) {
+                self.auto_paused = false;
+                return;
+            }
+            if (!self.anyPlayerWaiting()) {
+                setPaused(game, false);
+                self.auto_paused = false;
             }
         }
 
@@ -254,6 +274,13 @@ fn emit(game: anytype, comptime tag: []const u8, payload: anytype) void {
 fn setPaused(game: anytype, paused: bool) void {
     const G = GameType(@TypeOf(game));
     if (comptime @hasDecl(G, "setPaused")) game.setPaused(paused);
+}
+
+/// Auto-pause needs to both set and read the pause, so it can tell its own
+/// pause from the game's.
+fn canAutoPause(comptime P: type) bool {
+    const G = GameType(P);
+    return @hasDecl(G, "setPaused") and @hasDecl(G, "isPaused");
 }
 
 fn isPaused(game: anytype) bool {
