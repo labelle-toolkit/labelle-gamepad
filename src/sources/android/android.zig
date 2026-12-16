@@ -253,6 +253,36 @@ fn activityMissing() bool {
 /// the Java listener active (its callbacks never repeat an add).
 var refused_pending = std.atomic.Value(bool).init(false);
 
+/// Device ids already warned about as refused (no free record), so the
+/// warning comes once per device and not on every re-enumeration (#24). An
+/// id leaves the set when its device is removed or gets a record. Guarded
+/// by `lock`. When full, further ids are warned about each time.
+var refused_warned: [MAX_REFUSED_WARNED]i32 = undefined;
+var refused_warned_len: usize = 0;
+const MAX_REFUSED_WARNED = 32;
+/// Test seam: refusal warnings that would have been logged.
+var test_refused_warnings: u32 = 0;
+
+/// True when `device_id`'s refusal should be warned about: the first time
+/// for that id. Caller holds `lock`.
+fn firstRefusalLocked(device_id: i32) bool {
+    for (refused_warned[0..refused_warned_len]) |id| if (id == device_id) return false;
+    if (refused_warned_len < refused_warned.len) {
+        refused_warned[refused_warned_len] = device_id;
+        refused_warned_len += 1;
+    }
+    return true;
+}
+
+/// Forget a refused id, so a later refusal warns again. Caller holds `lock`.
+fn forgetRefusalLocked(device_id: i32) void {
+    for (refused_warned[0..refused_warned_len], 0..) |id, i| if (id == device_id) {
+        refused_warned_len -= 1;
+        refused_warned[i] = refused_warned[refused_warned_len];
+        return;
+    };
+}
+
 fn findLocked(device_id: i32) ?*Pad {
     for (&pads) |*p| {
         if (p.in_use and p.device_id == device_id) return p;
@@ -300,11 +330,16 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
         }
         break :blk null;
     } orelse {
-        if (!builtin.is_test)
-            std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+        if (firstRefusalLocked(device_id)) {
+            if (builtin.is_test)
+                test_refused_warnings += 1
+            else
+                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+        }
         refused_pending.store(true, .release);
         return false;
     };
+    forgetRefusalLocked(device_id);
     p.setName(name_text);
     // No descriptor, no identity: an empty one would give every such
     // pad the same reconnect key.
@@ -322,6 +357,7 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
 pub fn deviceRemoved(device_id: i32) void {
     lock.lock();
     defer lock.unlock();
+    forgetRefusalLocked(device_id);
     const p = findLocked(device_id) orelse return;
     p.toggle(false);
     state.removeDevice(device_id);
@@ -512,6 +548,8 @@ pub fn deinit() void {
     refused_pending.store(false, .release);
     lock.lock();
     pads = @splat(.{});
+    refused_warned_len = 0;
+    test_refused_warnings = 0;
     lock.unlock();
     state.reset();
 }
@@ -797,6 +835,26 @@ test "android: a missing activity warns once, after ACTIVITY_WARN_AFTER_CALLS ca
     // deinit starts the count over.
     deinit();
     try testing.expect(!activityMissing());
+}
+
+test "android: a refused device is warned about once per id, again after it is removed (#24)" {
+    fresh();
+    defer deinit();
+
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(i), PAD_SOURCES, "Pad", "d"));
+
+    // Every re-enumeration offers the 9th pad again: one warning only.
+    for (0..5) |_| try testing.expect(!deviceAdded(100, PAD_SOURCES, "Extra", "e"));
+    try testing.expectEqual(@as(u32, 1), test_refused_warnings);
+
+    // Another refused device gets its own warning.
+    try testing.expect(!deviceAdded(101, PAD_SOURCES, "Extra 2", "f"));
+    try testing.expectEqual(@as(u32, 2), test_refused_warnings);
+
+    // Removed, then refused again: warned again.
+    deviceRemoved(100);
+    try testing.expect(!deviceAdded(100, PAD_SOURCES, "Extra", "e"));
+    try testing.expectEqual(@as(u32, 3), test_refused_warnings);
 }
 
 test "android: a hat press and release batched into one motion event is still a press" {
