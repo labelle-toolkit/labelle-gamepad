@@ -225,6 +225,89 @@ test "auto-pause never lifts a pause the game set itself" {
     try testing.expect(g.paused);
 }
 
+/// A lost player 0 under auto-pause: connect, assign, real loss.
+fn lostAndAutoPaused(d: *Driver, g: *FakeGame) !void {
+    d.auto_pause_on_lost = true;
+    d.manager.config.debounce_lost_seconds = 0;
+    Src.connect(0, "Pad", G1);
+    d.pump(g, 0.016);
+    try d.manager.assign(0, 0);
+    d.pump(g, 0.016);
+    Src.disconnect(0);
+    d.pump(g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_lost) != null);
+    try testing.expect(g.paused);
+}
+
+test "auto-pause lifts when the lost player gets a replacement pad via players.assign" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+    try lostAndAutoPaused(&d, &g);
+
+    const G2: [16]u8 = @splat(2);
+    Src.connect(1, "Other", G2); // different guid: pooled, not restored
+    d.pump(&g, 0.016);
+    try testing.expect(g.paused);
+    try d.manager.assign(1, 0);
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_joined) != null);
+    try testing.expect(!g.paused);
+}
+
+test "auto-pause lifts when the lost player is removed via players.unassign" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+    try lostAndAutoPaused(&d, &g);
+
+    d.manager.unassign(0);
+    d.pump(&g, 0.016);
+    try testing.expect(!g.paused);
+}
+
+test "a pause the game takes after resuming itself is not lifted by the reconnect" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+    try lostAndAutoPaused(&d, &g);
+
+    g.paused = false; // the player resumes from the pause screen
+    d.pump(&g, 0.016);
+    g.paused = true; // ...and later opens the pause menu
+    d.pump(&g, 0.016);
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_restored) != null);
+    try testing.expect(g.paused);
+}
+
+test "a game with setPaused but no isPaused never gets auto-paused or unpaused" {
+    const NoIsPaused = struct {
+        paused: bool = false,
+        pub fn setPaused(self: *@This(), p: bool) void {
+            self.paused = p;
+        }
+    };
+    var d = fresh();
+    defer d.deinit();
+    d.auto_pause_on_lost = true;
+    d.manager.config.debounce_lost_seconds = 0;
+    var g = NoIsPaused{};
+
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try d.manager.assign(0, 0);
+    d.pump(&g, 0.016);
+    Src.disconnect(0);
+    d.pump(&g, 0.016);
+    try testing.expect(!g.paused); // loss does not pause
+    g.paused = true; // a manual pause
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try testing.expect(g.paused); // the reconnect leaves it alone
+}
+
 test "a disconnect is stamped with the frame that saw it, even after a hitch" {
     var d = fresh();
     defer d.deinit();
