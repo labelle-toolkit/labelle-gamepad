@@ -11,9 +11,11 @@
 //!   resolves every function it uses; with no SDL2, or one missing a symbol,
 //!   the source reads idle and logs one warning. The game ships SDL2 itself:
 //!   `SDL2.dll` next to the executable (or in System32; the current
-//!   directory is never searched), `libSDL2-2.0.so.0` on Linux,
-//!   `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS (Homebrew's
-//!   `/opt/homebrew/lib` and `/usr/local/lib` are tried too).
+//!   directory is never searched), `libSDL2-2.0.so.0` on Linux, and
+//!   on macOS `SDL2.framework` in the app bundle's `Contents/Frameworks`
+//!   or `libSDL2-2.0.0.dylib` next to the executable (then
+//!   `/Library/Frameworks` and Homebrew's `/opt/homebrew/lib` and
+//!   `/usr/local/lib`; never the current directory).
 //! * **Event-free.** The source never calls `SDL_PollEvent`, so it can run
 //!   next to a backend that owns SDL's event loop (the SDL render backend).
 //!   Each refresh calls `SDL_GameControllerUpdate` (which also runs SDL's
@@ -202,20 +204,29 @@ const win = struct {
 };
 
 /// Library names tried in order, per OS.
-const lib_names: []const [:0]const u8 = switch (os) {
-    .windows => &.{"SDL2.dll"},
-    // Homebrew's prefixes are not on dyld's default fallback path:
-    // /opt/homebrew on Apple Silicon, /usr/local on Intel.
-    .macos => &.{
-        "libSDL2-2.0.0.dylib",
-        "libSDL2.dylib",
-        "@executable_path/../Frameworks/SDL2.framework/SDL2",
-        "SDL2.framework/SDL2",
-        "/opt/homebrew/lib/libSDL2-2.0.0.dylib",
-        "/usr/local/lib/libSDL2-2.0.0.dylib",
-    },
-    else => &.{ "libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so" },
-};
+const lib_names = libNames(os);
+
+/// On macOS every entry is absolute or `@executable_path`-relative: dlopen
+/// resolves a bare leaf name through the current directory (for an
+/// unrestricted process) and a relative path with a slash against it, so a
+/// file in the launch directory could stand in for SDL2. The app's own copy
+/// comes first, so a system-wide SDL2 never shadows it. Homebrew's prefixes
+/// are not on dyld's default fallback path, so they are listed explicitly:
+/// /opt/homebrew on Apple Silicon, /usr/local on Intel. `DYLD_LIBRARY_PATH`
+/// still overrides any of these by leaf name.
+fn libNames(comptime target_os: std.Target.Os.Tag) []const [:0]const u8 {
+    return switch (target_os) {
+        .windows => &.{"SDL2.dll"},
+        .macos => &.{
+            "@executable_path/../Frameworks/SDL2.framework/SDL2",
+            "@executable_path/libSDL2-2.0.0.dylib",
+            "/Library/Frameworks/SDL2.framework/SDL2",
+            "/opt/homebrew/lib/libSDL2-2.0.0.dylib",
+            "/usr/local/lib/libSDL2-2.0.0.dylib",
+        },
+        else => &.{ "libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so" },
+    };
+}
 
 /// A real dlopen exists (see `linux.zig`: without libc, or on static musl,
 /// std.DynLib is Zig's ELF loader, which can't load SDL2).
@@ -691,6 +702,24 @@ test "sdl2: supported only on desktop targets" {
     try testing.expect(!supported(.linux, .android));
     try testing.expect(!supported(.emscripten, .none));
     try testing.expect(!supported(.ios, .none));
+}
+
+test "sdl2: macOS loads the bundled SDL2 first and never a cwd-relative path" {
+    const names = libNames(.macos);
+    try testing.expect(std.mem.startsWith(u8, names[0], "@executable_path/../Frameworks/"));
+    var homebrew_arm = false;
+    var homebrew_intel = false;
+    var seen_system = false;
+    for (names) |n| {
+        const bundled = std.mem.startsWith(u8, n, "@executable_path/");
+        // Absolute or bundle-relative only: no leaf names, no relative paths.
+        try testing.expect(bundled or n[0] == '/');
+        // Every bundle-relative entry precedes every system-wide one.
+        if (bundled) try testing.expect(!seen_system) else seen_system = true;
+        if (std.mem.startsWith(u8, n, "/opt/homebrew/lib/")) homebrew_arm = true;
+        if (std.mem.startsWith(u8, n, "/usr/local/lib/")) homebrew_intel = true;
+    }
+    try testing.expect(homebrew_arm and homebrew_intel);
 }
 
 test "sdl2: every SDL button maps to its physical canonical button" {
