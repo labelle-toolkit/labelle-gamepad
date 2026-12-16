@@ -32,7 +32,7 @@ In `project.labelle`:
     .{
         .name = "gamepad", // must be "gamepad"
         .repo = "github.com/labelle-toolkit/labelle-gamepad",
-        .version = "0.2.0",
+        .version = "0.3.0",
         .params = .{ .max_players = 4 }, // optional
     },
 },
