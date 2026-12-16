@@ -334,6 +334,8 @@ const ndk = if (is_android) struct {
     extern fn AKeyEvent_getAction(event: *AInputEvent) i32;
     extern fn AKeyEvent_getKeyCode(event: *AInputEvent) i32;
     extern fn AMotionEvent_getAxisValue(event: *AInputEvent, axis: i32, pointer_index: usize) f32;
+    extern fn AMotionEvent_getHistorySize(event: *AInputEvent) usize;
+    extern fn AMotionEvent_getHistoricalAxisValue(event: *AInputEvent, axis: i32, pointer_index: usize, history_index: usize) f32;
 
     // android_gamepad_jni.c
     extern fn labelle_gamepad_android_init(activity: ?*const anyopaque) void;
@@ -381,12 +383,39 @@ fn onInputEvent(event: *core_android.AInputEvent) bool {
         return true;
     }
     if (etype == AINPUT_EVENT_TYPE_MOTION and routeMotion(source)) {
-        var axes: [state.FORWARDED_AXIS_COUNT]f32 = undefined;
-        for (&axes, forwarded_axis_ids) |*v, axis| v.* = ndk.AMotionEvent_getAxisValue(event, axis, 0);
-        state.applyMotion(device_id, axes);
+        applyMotionSamples(device_id, ndk.AMotionEvent_getHistorySize(event), NdkMotion{ .event = event });
         return true;
     }
     return false;
+}
+
+/// Reads one `AMotionEvent`'s samples for `applyMotionSamples`.
+const NdkMotion = struct {
+    event: *core_android.AInputEvent,
+
+    fn axis(self: NdkMotion, axis_id: i32, history: ?usize) f32 {
+        return if (history) |h|
+            ndk.AMotionEvent_getHistoricalAxisValue(self.event, axis_id, 0, h)
+        else
+            ndk.AMotionEvent_getAxisValue(self.event, axis_id, 0);
+    }
+};
+
+/// Feed every sample of one motion event to the state, oldest first: the
+/// `history` batched samples, then the current one (labelle-gamepad#31).
+/// Android batches joystick samples into one MotionEvent, so a hat or
+/// analog-trigger press and release can both sit in its history; reading
+/// only the current sample would never show the press, and `pressed_latch`
+/// could not keep it. `reader.axis(axis_id, history_index_or_null)` returns
+/// a sample's value (null = the current sample).
+fn applyMotionSamples(device_id: i32, history: usize, reader: anytype) void {
+    var axes: [state.FORWARDED_AXIS_COUNT]f32 = undefined;
+    for (0..history) |h| {
+        for (&axes, forwarded_axis_ids) |*v, axis_id| v.* = reader.axis(axis_id, h);
+        state.applyMotion(device_id, axes);
+    }
+    for (&axes, forwarded_axis_ids) |*v, axis_id| v.* = reader.axis(axis_id, null);
+    state.applyMotion(device_id, axes);
 }
 
 /// Start the JNI glue once the activity exists. Cheap when already started.
@@ -722,6 +751,30 @@ test "android: a quick plug and unplug still yields both events, in order" {
     try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
     try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
     try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+}
+
+test "android: a hat press and release batched into one motion event is still a press" {
+    fresh();
+    defer deinit();
+
+    _ = deviceAdded(5, PAD_SOURCES, "Generic USB Gamepad", "d5");
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+
+    // One event: history = [hat right], current = [hat centred].
+    const Batched = struct {
+        fn axis(_: @This(), axis_id: i32, history: ?usize) f32 {
+            if (axis_id != forwarded_axis_ids[state.FA_HAT_X]) return 0;
+            return if (history) |_| 1 else 0;
+        }
+    };
+    applyMotionSamples(5, 1, Batched{});
+    update();
+    try testing.expect(isButtonPressed(5, btn(.left_face_right)));
+    // The next frame sees the release the event ended on.
+    update();
+    try testing.expect(!isButtonDown(5, btn(.left_face_right)));
+    try testing.expect(!isButtonPressed(5, btn(.left_face_right)));
 }
 
 test "android: input reads idle until the connect is delivered, then a held button is a press" {
