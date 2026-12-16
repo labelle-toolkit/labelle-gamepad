@@ -566,6 +566,12 @@ fn refresh(sample: bool) void {
         p.handle = h;
         p.connected = true;
         p.raw = .{};
+        // A reused slot still holds the last pad's snapshots: drained twice
+        // with no update() between, the new pad would read them as its own
+        // and lose its first press.
+        p.prev_buttons = @splat(false);
+        p.cur_buttons = @splat(false);
+        p.axes = @splat(0);
         if (sample) prov.read(h, &p.raw);
         bumpPending(p);
     }
@@ -998,6 +1004,38 @@ test "apple_gc: a pad found by update() reads idle until its connect is delivere
     try testing.expect(isAvailable(0));
     try testing.expect(isButtonPressed(0, btn(.right_face_down)));
     try testing.expectEqual(@as(f32, 1), axisValue(0, ax(.left_x)));
+}
+
+test "apple_gc: a pad reusing a slot between two drains starts from idle" {
+    Fake.install();
+    defer deinit();
+
+    Fake.present[0] = true;
+    Fake.state[0] = .{ .a = true, .left_x = 1 };
+    _ = drain();
+    update();
+    try testing.expect(isButtonDown(0, btn(.right_face_down)));
+
+    // The caller drains until empty before update(): the first call
+    // delivers A's disconnect, the second gives slot 0 to B and its connect.
+    Fake.present[0] = false;
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    Fake.present[1] = true;
+    Fake.state[1] = .{ .a = true };
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(u32, 0), evs[0].slot);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+
+    // B shows none of A's state, and its held A is a press on its first frame.
+    try testing.expect(!isButtonDown(0, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, ax(.left_x)));
+    update();
+    try testing.expect(isButtonDown(0, btn(.right_face_down)));
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, ax(.left_x)));
 }
 
 test "apple_gc: only update() samples the elements" {
