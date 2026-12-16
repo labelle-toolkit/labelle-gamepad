@@ -37,7 +37,9 @@
 //! device init can block for seconds on connect. On Windows, with no SDL
 //! window, the source also turns off SDL's RawInput driver: it is fed by
 //! window messages nobody pumps in event-free mode, so Xbox pads would
-//! never update; SDL then reads them through XInput. Hints are only set
+//! never update; SDL then reads them through XInput. The source also sets
+//! `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` to "0", so HIDAPI Nintendo pads
+//! keep positional face buttons. Hints are only set
 //! when the source is the first to start SDL's joystick subsystem.
 //!
 //! Opening a controller can take SDL a while: on Windows, connecting a
@@ -324,6 +326,10 @@ pub fn init() void {
     const sdl = sdl_api.?;
     if (sdl.SDL_WasInit(SDL_INIT_JOYSTICK) == 0) {
         _ = sdl.SDL_SetHint("SDL_JOYSTICK_HIDAPI", if (hidapi) "1" else "0");
+        // `button_map` is positional, but SDL defaults this hint to "1":
+        // HIDAPI Nintendo pads then report A/B and X/Y by their printed
+        // labels, swapping the face buttons.
+        _ = sdl.SDL_SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
         // SDL's RawInput driver (Xbox pads on Windows) is fed by window
         // messages, which only SDL's video event loop pumps. Without it,
         // Xbox pads plugged in later are never seen and the state of those
@@ -552,6 +558,7 @@ const Fake = struct {
     var flushes: u32 = 0;
     var video: bool = false;
     var hint: [2]u8 = .{ 0, 0 };
+    var labels_hint: u8 = 0;
     var init_rc: c_int = 0;
 
     fn plug(label: [:0]const u8) *Device {
@@ -577,8 +584,10 @@ const Fake = struct {
         return @ptrCast(@alignCast(c));
     }
 
-    fn setHint(_: [*:0]const u8, v: [*:0]const u8) callconv(.c) c_int {
-        hint[0] = v[0];
+    fn setHint(key: [*:0]const u8, v: [*:0]const u8) callconv(.c) c_int {
+        const n = std.mem.span(key);
+        if (std.mem.eql(u8, n, "SDL_JOYSTICK_HIDAPI")) hint[0] = v[0];
+        if (std.mem.eql(u8, n, "SDL_GAMECONTROLLER_USE_BUTTON_LABELS")) labels_hint = v[0];
         return 1;
     }
     fn initSub(_: u32) callconv(.c) c_int {
@@ -638,6 +647,7 @@ const Fake = struct {
         flushes = 0;
         video = false;
         hint = .{ 0, 0 };
+        labels_hint = 0;
         init_rc = rc;
         sdl_api = .{
             .SDL_SetHint = &setHint,
@@ -876,6 +886,8 @@ test "sdl2: event-free; flushes SDL's queue only when no video subsystem owns it
 test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
     Fake.install();
     try testing.expectEqual(@as(u8, if (hidapi) '1' else '0'), Fake.hint[0]);
+    // Positional face buttons on Nintendo pads too.
+    try testing.expectEqual(@as(u8, '0'), Fake.labels_hint);
     _ = Fake.plug("Pad A");
     _ = Fake.plug("Pad B");
     _ = drain();
