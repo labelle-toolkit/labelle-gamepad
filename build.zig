@@ -11,11 +11,15 @@ const std = @import("std");
 /// Steps:
 ///   zig build test             run every unit test on the host
 ///   zig build check -Dtarget=… compile the tests and the probe for another
-///                              target (no run)
+///                              target (no run). For iOS and tvOS, which
+///                              cannot be linked without an Apple SDK, the
+///                              tests are compiled to objects and the probe
+///                              is skipped.
 ///   zig build probe            install zig-out/bin/evdev-probe, the runtime
 ///                              probe: Linux uinput check
-///                              (tools/run_detection_check.sh), and on
-///                              Windows the XInput source
+///                              (tools/run_detection_check.sh), on Windows
+///                              the XInput source, and on macOS the
+///                              GameController source
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -107,7 +111,27 @@ pub fn build(b: *std.Build) void {
     probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 
     const check_step = b.step("check", "Compile the tests and the probe for -Dtarget without running them");
-    check_step.dependOn(&unit_tests.step);
-    check_step.dependOn(&api_tests.step);
-    check_step.dependOn(&probe.step);
+    // iOS and tvOS executables cannot be linked without an Apple SDK (Zig
+    // ships libSystem stubs for macOS only), so there the check compiles
+    // the same tests to objects: full semantic analysis, no link. The
+    // probe is a desktop tool and is skipped.
+    const apple_mobile = t.os.tag == .ios or t.os.tag == .tvos;
+    if (apple_mobile) {
+        const unit_obj = b.addTest(.{
+            .name = "unit",
+            .root_module = unit_tests.root_module,
+            .emit_object = true,
+        });
+        const api_obj = b.addTest(.{
+            .name = "api",
+            .root_module = api_tests.root_module,
+            .emit_object = true,
+        });
+        check_step.dependOn(&unit_obj.step);
+        check_step.dependOn(&api_obj.step);
+    } else {
+        check_step.dependOn(&unit_tests.step);
+        check_step.dependOn(&api_tests.step);
+        check_step.dependOn(&probe.step);
+    }
 }

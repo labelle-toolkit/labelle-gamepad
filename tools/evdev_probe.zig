@@ -1,5 +1,6 @@
-//! Gamepad runtime probe: the Linux uinput runtime check, and on Windows a
-//! manual check of the XInput source against real or virtual pads.
+//! Gamepad runtime probe: the Linux uinput runtime check, on Windows a
+//! manual check of the XInput source against real or virtual pads, and on
+//! macOS a manual check of the GameController source.
 //!
 //! Adapted from labelle-core `src/evdev_probe_main.zig` (labelle-core#33).
 //! The core probe called the source directly; this one goes through the
@@ -20,7 +21,10 @@
 //! more than 0.5 from the last printed value. Driven by
 //! `tools/uinput_feeder.py` and asserted by `tools/run_detection_check.sh`.
 //! Works on any Linux with `/dev/uinput`, including stock WSL2. On Windows
-//! the same binary watches the XInput source (`SOURCE xinput`).
+//! the same binary watches the XInput source (`SOURCE xinput`). On macOS it
+//! watches the GameController source (`SOURCE apple_gc`) and runs the main
+//! run loop between polls, as a windowed game does, because GameController
+//! discovers pads and delivers their input through it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,10 +40,36 @@ const win = struct {
     extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;
 };
 
-/// Plain sleep with no `Io`: nanosleep on Linux, `Sleep` on Windows. No-op
-/// on other hosts, where the probe has nothing to watch anyway.
+/// CoreFoundation's run loop, loaded at runtime like the sources load
+/// their libraries (macOS only).
+const cf = struct {
+    const RunInMode = *const fn (mode: ?*const anyopaque, seconds: f64, return_after_source: u8) callconv(.c) i32;
+    var run_in_mode: ?RunInMode = null;
+    var default_mode: ?*const anyopaque = null;
+
+    fn load() void {
+        var lib = std.DynLib.open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return;
+        run_in_mode = lib.lookup(RunInMode, "CFRunLoopRunInMode");
+        // `kCFRunLoopDefaultMode` is a `CFStringRef` variable.
+        const mode_ptr = lib.lookup(*const ?*const anyopaque, "kCFRunLoopDefaultMode") orelse return;
+        default_mode = mode_ptr.*;
+    }
+};
+
+/// Plain sleep with no `Io`: nanosleep on Linux, `Sleep` on Windows, and on
+/// macOS the main run loop for the same time. No-op on other hosts, where
+/// the probe has nothing to watch anyway.
 fn sleepPoll() void {
-    if (comptime builtin.target.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .macos) {
+        if (cf.run_in_mode) |run| {
+            if (cf.default_mode) |mode| {
+                _ = run(mode, @as(f64, @floatFromInt(POLL_NS)) / std.time.ns_per_s, 0);
+                return;
+            }
+        }
+        const ts: std.c.timespec = .{ .sec = 0, .nsec = POLL_NS };
+        _ = std.c.nanosleep(&ts, null);
+    } else if (comptime builtin.target.os.tag == .linux) {
         const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = POLL_NS };
         _ = std.os.linux.nanosleep(&ts, null);
     } else if (comptime builtin.target.os.tag == .windows) {
@@ -48,7 +78,11 @@ fn sleepPoll() void {
 }
 
 fn nowNs() u64 {
-    if (comptime builtin.target.os.tag == .linux) {
+    if (comptime builtin.target.os.tag == .macos) {
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    } else if (comptime builtin.target.os.tag == .linux) {
         var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
@@ -90,6 +124,7 @@ const ProbeGame = struct {
 
 pub fn main() void {
     std.debug.print("SOURCE {s}\n", .{gamepad.source_name});
+    if (comptime builtin.target.os.tag == .macos) cf.load();
     var game = ProbeGame{};
     gamepad.Systems.setup(&game);
     defer gamepad.Systems.deinit();
