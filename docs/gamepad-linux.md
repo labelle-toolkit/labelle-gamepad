@@ -64,7 +64,7 @@ gets access to any joystick/gamepad node, no group membership or re-login
 required:
 
 ```sh
-sudo cp share/udev/99-labelle-gamepads.rules /etc/udev/rules.d/
+sudo cp share/udev/70-labelle-gamepads.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input
 ```
@@ -72,6 +72,17 @@ sudo udevadm trigger --subsystem-match=input
 Then replug the controller (or re-trigger udev as above). The `uaccess` tag
 grants access to whoever is logged in at the seat, which is the modern
 systemd-logind approach and survives across users.
+
+The file name matters: systemd applies `uaccess` in `73-seat-late.rules`, and
+udev runs rule files in name order, so the rule must sort before `73`. Earlier
+versions shipped it as `99-labelle-gamepads.rules`, which tagged the node too
+late to grant anything. If you installed that file, remove it
+(`sudo rm /etc/udev/rules.d/99-labelle-gamepads.rules`) and install the `70-`
+one.
+
+Recent systemd versions already tag joystick nodes `uaccess` in their own
+`70-uaccess.rules`. On those, pads may work without this rule; it does no harm
+there.
 
 ### Option B: input group
 
