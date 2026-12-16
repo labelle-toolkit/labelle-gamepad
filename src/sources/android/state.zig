@@ -298,7 +298,10 @@ const Device = struct {
     /// Recompute `buttons_down` from the two input sources. Non-dpad buttons
     /// mirror `key_down`; the four dpad buttons additionally OR in the hat axis
     /// (`FA_HAT_X`/`FA_HAT_Y`), since many pads (e.g. Xbox over Android) report
-    /// the dpad as a HAT MotionEvent rather than `AKEYCODE_DPAD_*` keys.
+    /// the dpad as a HAT MotionEvent rather than `AKEYCODE_DPAD_*` keys. The
+    /// `*_trigger_2` buttons also OR in their analog trigger at or past
+    /// `mapping.TRIGGER_BUTTON_THRESHOLD`, so the press latch catches a pull
+    /// that is released again before the next snapshot.
     fn recompute(self: *Device) void {
         const before = self.buttons_down;
         self.buttons_down = self.key_down;
@@ -309,6 +312,11 @@ const Device = struct {
         if (hx > HAT_DEADZONE) self.buttons_down[BTN_LEFT_FACE_RIGHT] = true;
         if (hy < -HAT_DEADZONE) self.buttons_down[BTN_LEFT_FACE_UP] = true;
         if (hy > HAT_DEADZONE) self.buttons_down[BTN_LEFT_FACE_DOWN] = true;
+        const q = self.effectiveQuirk();
+        if (self.forwarded_axis[axisToForwardedIndex(AXIS_LEFT_TRIGGER, q).?] >= mapping.TRIGGER_BUTTON_THRESHOLD)
+            self.buttons_down[BTN_LEFT_TRIGGER_2] = true;
+        if (self.forwarded_axis[axisToForwardedIndex(AXIS_RIGHT_TRIGGER, q).?] >= mapping.TRIGGER_BUTTON_THRESHOLD)
+            self.buttons_down[BTN_RIGHT_TRIGGER_2] = true;
         for (&self.pressed_latch, self.buttons_down, before) |*latch, now, was| {
             if (now and !was) latch.* = true;
         }
@@ -495,9 +503,9 @@ pub const Snapshot = struct {
 
 /// The canonical buttons and axes of `device_id` for this frame, honoring
 /// its quirk and the observed trigger routing. A button that went down since
-/// the last call reads down even if it was already released. An analog
-/// trigger at or past `mapping.TRIGGER_BUTTON_THRESHOLD` also reads as its
-/// `*_trigger_2` button. Idle when the device has no record. Clears the
+/// the last call reads down even if it was already released; that includes
+/// an analog trigger pulled past `mapping.TRIGGER_BUTTON_THRESHOLD` (see
+/// `Device.recompute`). Idle when the device has no record. Clears the
 /// press latch, so call it once per device per frame.
 pub fn snapshot(device_id: u32) Snapshot {
     table.mutex.lock();
@@ -511,8 +519,6 @@ pub fn snapshot(device_id: u32) Snapshot {
         const fi = axisToForwardedIndex(@intCast(axis), q) orelse continue;
         v.* = d.forwarded_axis[fi];
     }
-    if (out.axes[AXIS_LEFT_TRIGGER] >= mapping.TRIGGER_BUTTON_THRESHOLD) out.buttons[BTN_LEFT_TRIGGER_2] = true;
-    if (out.axes[AXIS_RIGHT_TRIGGER] >= mapping.TRIGGER_BUTTON_THRESHOLD) out.buttons[BTN_RIGHT_TRIGGER_2] = true;
     return out;
 }
 
@@ -812,6 +818,32 @@ test "snapshot: canonical axes and the trigger_2 threshold" {
     const idle = snapshot(99);
     for (idle.buttons) |b| try std.testing.expect(!b);
     for (idle.axes) |v| try std.testing.expectEqual(@as(f32, 0), v);
+}
+
+test "snapshot: an analog trigger pulled and released between snapshots is a press" {
+    table = .{};
+    const id: i32 = 7;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad"); // connect
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_RTRIGGER] = 0.9; // past the threshold…
+    applyMotion(id, axes);
+    axes[FA_RTRIGGER] = 0; // …and back before the next snapshot
+    applyMotion(id, axes);
+    const snap = snapshot(uid);
+    try std.testing.expect(snap.buttons[BTN_RIGHT_TRIGGER_2]);
+    try std.testing.expectEqual(@as(f32, 0), snap.axes[AXIS_RIGHT_TRIGGER]);
+    try std.testing.expect(!snapshot(uid).buttons[BTN_RIGHT_TRIGGER_2]);
+
+    // Analog and digital L2 are OR-ed: releasing one keeps the other down.
+    applyKey(id, AKEYCODE_BUTTON_L2, true);
+    axes[FA_LTRIGGER] = 1;
+    applyMotion(id, axes);
+    applyKey(id, AKEYCODE_BUTTON_L2, false);
+    try std.testing.expect(buttonDown(uid, BTN_LEFT_TRIGGER_2));
+    axes[FA_LTRIGGER] = 0;
+    applyMotion(id, axes);
+    try std.testing.expect(!buttonDown(uid, BTN_LEFT_TRIGGER_2));
 }
 
 test "reset forgets every device" {

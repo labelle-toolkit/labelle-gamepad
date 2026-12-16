@@ -153,33 +153,39 @@ static int is_gamepad_sources(jint sources) {
            ((sources & LBL_SOURCE_JOYSTICK) == LBL_SOURCE_JOYSTICK);
 }
 
+// probe_and_emit_add results.
+#define LBL_PROBE_FAILED (-1) // inconclusive (JNI failure): keep what we know
+#define LBL_PROBE_NOT_PAD 0   // gone, or no gamepad/joystick sources
+#define LBL_PROBE_PAD 1       // a gamepad/joystick (known, added or refused)
+
 // Resolve InputDevice metadata for `device_id`; if it is a gamepad we have not
-// reported yet, emit a `connected` and seed its state. Returns 1 if the device
-// exposes gamepad/joystick sources (whether or not it was newly added — an
-// already-known gamepad also returns 1), 0 if it is not a controller or could
-// not be resolved. Idempotent: calling it repeatedly for a live pad emits at
-// most one add.
+// reported yet, emit a `connected` and seed its state. Returns LBL_PROBE_PAD if
+// the device exposes gamepad/joystick sources (whether or not it was newly
+// added), LBL_PROBE_NOT_PAD if it is gone or not a controller, and
+// LBL_PROBE_FAILED if the lookup itself failed, so callers do not take a
+// failed probe for a lost pad. Idempotent: calling it repeatedly for a live
+// pad emits at most one add. Call with `g_known_lock` held.
 static int probe_and_emit_add(JNIEnv *env, jint device_id) {
     // All cached method IDs must be present — calling a NULL jmethodID is UB.
     if (!g_input_device_cls || !g_mid_get_device || !g_mid_get_name ||
         !g_mid_get_descriptor || !g_mid_get_sources) {
-        return 0;
+        return LBL_PROBE_FAILED;
     }
     jobject device = (*env)->CallStaticObjectMethod(
         env, g_input_device_cls, g_mid_get_device, device_id);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        return 0;
+        return LBL_PROBE_FAILED;
     }
     if (device == NULL) {
-        return 0;
+        return LBL_PROBE_NOT_PAD; // no such device any more
     }
 
     jint sources = (*env)->CallIntMethod(env, device, g_mid_get_sources);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         (*env)->DeleteLocalRef(env, device);
-        return 0;
+        return LBL_PROBE_FAILED;
     }
 
     // getInputDeviceIds() returns ALL input devices (keyboards, touchscreens,
@@ -190,14 +196,14 @@ static int probe_and_emit_add(JNIEnv *env, jint device_id) {
     // emit, so we gate here at the discovery point.)
     if (!is_gamepad_sources(sources)) {
         (*env)->DeleteLocalRef(env, device);
-        return 0;
+        return LBL_PROBE_NOT_PAD;
     }
 
     // Already reported — nothing to emit, but it IS a gamepad, so report that so
     // the "changed" path does not mistake it for a removal.
     if (lbl_is_known(device_id)) {
         (*env)->DeleteLocalRef(env, device);
-        return 1;
+        return LBL_PROBE_PAD;
     }
 
     jstring jname = (jstring)(*env)->CallObjectMethod(env, device, g_mid_get_name);
@@ -211,8 +217,18 @@ static int probe_and_emit_add(JNIEnv *env, jint device_id) {
         jdesc = NULL;
     }
 
+    // GetStringUTFChars can throw (OutOfMemoryError); clear it before the
+    // next JNI call, which is not allowed with an exception pending.
     const char *name = jname ? (*env)->GetStringUTFChars(env, jname, NULL) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        name = NULL;
+    }
     const char *desc = jdesc ? (*env)->GetStringUTFChars(env, jdesc, NULL) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        desc = NULL;
+    }
 
     // Registers the pad and seeds its axis-routing quirk from the name (#250).
     // Refused (no free record): leave it unknown so a later poll retries it.
@@ -232,7 +248,7 @@ static int probe_and_emit_add(JNIEnv *env, jint device_id) {
     (*env)->DeleteLocalRef(env, device);
     if (jname) (*env)->DeleteLocalRef(env, jname);
     if (jdesc) (*env)->DeleteLocalRef(env, jdesc);
-    return 1;
+    return LBL_PROBE_PAD;
 }
 
 // Emit a `disconnected` for `device_id` if we had reported it. No JNI metadata
@@ -279,10 +295,10 @@ lbl_native_on_device_changed(
     // A changed device may have gained OR lost gamepad sources. Reconcile: if it
     // is a gamepad, ensure it is reported (probe_and_emit_add adds it if new); if
     // it is no longer a gamepad but we had reported it, treat the change as a
-    // removal.
+    // removal. A failed probe proves nothing, so it keeps the pad.
     (void)thiz;
     pthread_mutex_lock(&g_known_lock);
-    if (!probe_and_emit_add(env, device_id)) {
+    if (probe_and_emit_add(env, device_id) == LBL_PROBE_NOT_PAD) {
         emit_removed(device_id);
     }
     pthread_mutex_unlock(&g_known_lock);
@@ -354,7 +370,11 @@ static JNIEnv *lbl_get_env(void) {
     if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK || env == NULL) {
         return NULL;
     }
-    pthread_setspecific(g_attach_key, g_vm);
+    if (pthread_setspecific(g_attach_key, g_vm) != 0) {
+        // Nothing could detach this thread later: undo the attach now.
+        (*g_vm)->DetachCurrentThread(g_vm);
+        return NULL;
+    }
     return env;
 }
 
@@ -398,6 +418,12 @@ static void enumerate_existing(JNIEnv *env) {
     (*env)->DeleteLocalRef(env, im_cls);
 }
 
+static void lbl_clear_exception(JNIEnv *env) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+}
+
 // Cache the InputDevice static/instance methods used by probe_and_emit_add.
 static void cache_input_device_methods(JNIEnv *env) {
     jclass local = (*env)->FindClass(env, "android/view/InputDevice");
@@ -413,20 +439,22 @@ static void cache_input_device_methods(JNIEnv *env) {
         }
         return;
     }
+    // A failed GetStaticMethodID/GetMethodID throws NoSuchMethodError; clear
+    // it after EACH lookup, since no JNI call may run with one pending. A
+    // failed lookup leaves its id NULL, and probe_and_emit_add refuses to run
+    // with any NULL id.
     g_mid_get_device = (*env)->GetStaticMethodID(
         env, g_input_device_cls, "getDevice", "(I)Landroid/view/InputDevice;");
+    lbl_clear_exception(env);
     g_mid_get_name = (*env)->GetMethodID(
         env, g_input_device_cls, "getName", "()Ljava/lang/String;");
+    lbl_clear_exception(env);
     g_mid_get_descriptor = (*env)->GetMethodID(
         env, g_input_device_cls, "getDescriptor", "()Ljava/lang/String;");
+    lbl_clear_exception(env);
     g_mid_get_sources = (*env)->GetMethodID(
         env, g_input_device_cls, "getSources", "()I");
-    // A failed GetStaticMethodID/GetMethodID throws NoSuchMethodError; clear it
-    // so the env isn't left with a pending exception for later JNI calls.
-    // probe_and_emit_add still guards against any NULL id before use.
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-    }
+    lbl_clear_exception(env);
 }
 
 // Acquire the InputManager via Context.getSystemService(Context.INPUT_SERVICE).
@@ -519,6 +547,9 @@ static jobject make_main_handler(JNIEnv *env) {
 // case until labelle-cli ships the classes.dex packaging step. Sets
 // g_listener_active on success.
 static void register_listener(JNIEnv *env) {
+    if (g_input_manager == NULL) {
+        return; // nothing to register with; polling has nothing to read either
+    }
     jclass listener_cls = (*env)->FindClass(
         env, "com/labelle/gamepad/LabelleInputDeviceListener");
     if (listener_cls == NULL) {
@@ -605,11 +636,14 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
 
     cache_input_device_methods(env);
     acquire_input_manager(env, activity->clazz);
-    enumerate_existing(env);
 
     // Attach the Java listener for live deltas when the shim class is present;
     // otherwise the polling fallback (labelle_gamepad_android_poll) carries them.
+    // Register BEFORE enumerating: registration does not replay devices that
+    // are already present, so a pad plugged in between an enumeration and the
+    // registration would otherwise be reported by neither path.
     register_listener(env);
+    enumerate_existing(env);
 }
 
 // Polling re-enumeration fallback (#258). Re-reads getInputDeviceIds() and
@@ -617,51 +651,43 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
 // Idempotent and cheap enough to call each frame; the caller may throttle it
 // (or skip it when labelle_gamepad_android_listener_active() is true). Safe to
 // call before init (no-op) and from the game thread (attaches its own env).
-void labelle_gamepad_android_poll(void) {
-    if (g_input_manager == NULL) {
-        return;
-    }
-    JNIEnv *env = lbl_get_env();
-    if (env == NULL) {
-        return;
-    }
-
+// Returns 1 when the reconcile completed, 0 when it could not run or could
+// not read the device list (the caller may retry).
+static int poll_locked(JNIEnv *env) {
     jclass im_cls = (*env)->GetObjectClass(env, g_input_manager);
     if (im_cls == NULL) {
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-        }
-        return;
+        lbl_clear_exception(env);
+        return 0;
     }
     jmethodID mid_ids = (*env)->GetMethodID(env, im_cls, "getInputDeviceIds", "()[I");
     if (!mid_ids) {
-        (*env)->ExceptionClear(env);
+        lbl_clear_exception(env);
         (*env)->DeleteLocalRef(env, im_cls);
-        return;
+        return 0;
     }
     jintArray ids = (jintArray)(*env)->CallObjectMethod(env, g_input_manager, mid_ids);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         (*env)->DeleteLocalRef(env, im_cls);
-        return;
+        return 0;
     }
     if (ids == NULL) {
         (*env)->DeleteLocalRef(env, im_cls);
-        return;
+        return 0;
     }
     jsize n = (*env)->GetArrayLength(env, ids);
     jint *elems = (*env)->GetIntArrayElements(env, ids, NULL);
     if (elems == NULL) {
+        lbl_clear_exception(env);
         (*env)->DeleteLocalRef(env, ids);
         (*env)->DeleteLocalRef(env, im_cls);
-        return;
+        return 0;
     }
 
     // Removal sweep: any known id absent from the fresh enumeration is gone. A
     // disconnected controller drops out of getInputDeviceIds(). Collect first,
     // then emit — emit_removed() mutates g_known_ids, so we must not iterate it
     // while it changes.
-    pthread_mutex_lock(&g_known_lock);
     jint to_remove[LBL_MAX_TRACKED];
     int rm = 0;
     for (int i = 0; i < g_known_count; i++) {
@@ -685,17 +711,39 @@ void labelle_gamepad_android_poll(void) {
     // non-gamepads and already-known pads, so only genuine new pads emit. A
     // known id that is no longer a gamepad (it kept its id but lost its
     // GAMEPAD/JOYSTICK sources) is removed, as in the listener's "changed"
-    // path; emit_removed() no-ops for ids we never reported.
+    // path; emit_removed() no-ops for ids we never reported. A failed probe
+    // keeps the pad and makes the reconcile incomplete.
+    int complete = 1;
     for (jsize j = 0; j < n; j++) {
-        if (!probe_and_emit_add(env, elems[j])) {
+        int r = probe_and_emit_add(env, elems[j]);
+        if (r == LBL_PROBE_NOT_PAD) {
             emit_removed(elems[j]);
+        } else if (r == LBL_PROBE_FAILED) {
+            complete = 0;
         }
     }
-    pthread_mutex_unlock(&g_known_lock);
 
     (*env)->ReleaseIntArrayElements(env, ids, elems, JNI_ABORT);
     (*env)->DeleteLocalRef(env, ids);
     (*env)->DeleteLocalRef(env, im_cls);
+    return complete;
+}
+
+int labelle_gamepad_android_poll(void) {
+    if (g_input_manager == NULL) {
+        return 0;
+    }
+    JNIEnv *env = lbl_get_env();
+    if (env == NULL) {
+        return 0;
+    }
+    // Hold the lock from the snapshot to the end of the reconcile: a listener
+    // add between reading the id list and sweeping it would otherwise be
+    // removed again as "absent".
+    pthread_mutex_lock(&g_known_lock);
+    int complete = poll_locked(env);
+    pthread_mutex_unlock(&g_known_lock);
+    return complete;
 }
 
 // 1 when the Java InputDeviceListener is attached and delivering live deltas, so
@@ -751,11 +799,18 @@ static void shutdown_with_env(JNIEnv *env) {
         (*env)->DeleteGlobalRef(env, g_input_manager);
         g_input_manager = NULL;
     }
+    // A listener callback already running holds g_known_lock while it calls
+    // through the class (unregister does not wait for it). Free the class
+    // under the lock; a callback that starts later sees NULL and bails out.
+    pthread_mutex_lock(&g_known_lock);
     if (g_input_device_cls) {
         (*env)->DeleteGlobalRef(env, g_input_device_cls);
         g_input_device_cls = NULL;
     }
-    pthread_mutex_lock(&g_known_lock);
+    g_mid_get_device = NULL;
+    g_mid_get_name = NULL;
+    g_mid_get_descriptor = NULL;
+    g_mid_get_sources = NULL;
     g_known_count = 0;
     pthread_mutex_unlock(&g_known_lock);
 }
@@ -765,7 +820,7 @@ static void shutdown_with_env(JNIEnv *env) {
 // Non-Android targets: provide the entry points as no-ops so the symbols
 // resolve if (improbably) referenced, and the TU is never empty.
 void labelle_gamepad_android_init(const void *activity_ptr) { (void)activity_ptr; }
-void labelle_gamepad_android_poll(void) {}
+int labelle_gamepad_android_poll(void) { return 0; }
 int labelle_gamepad_android_listener_active(void) { return 0; }
 void labelle_gamepad_android_shutdown(void) {}
 

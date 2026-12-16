@@ -250,9 +250,12 @@ fn slotPadLocked(slot: u32) ?*Pad {
     return findLocked(@bitCast(slot));
 }
 
-/// Connected now, and its connect delivered.
+/// Connected now, and the connect of THIS connection delivered. After a
+/// same-id reconnect, `reported` still acknowledges the old connection
+/// while `pending` holds the undelivered disconnect and connect, so the pad
+/// stays idle until both are drained.
 fn live(p: *const Pad) bool {
-    return p.connected and p.reported;
+    return p.connected and p.reported and p.pending == 0;
 }
 
 /// True when `device_id` is a connected pad in the registry.
@@ -267,42 +270,46 @@ fn isRegistered(device_id: i32) bool {
 /// thread. Re-reporting a connected device refreshes its identity only.
 /// Returns false when every record is taken: the glue then does not mark the
 /// device as known, so its next re-enumeration offers it again.
+///
+/// The state record is created under the registry lock, before the pad
+/// reads as connected: an input event that sees the pad registered always
+/// finds its record (lock order registry → state, as in `update`).
 pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descriptor: []const u8) bool {
-    {
-        lock.lock();
-        defer lock.unlock();
-        const p = findLocked(device_id) orelse blk: {
-            for (&pads) |*q| {
-                if (!q.in_use or q.idle()) {
-                    q.* = .{ .in_use = true, .device_id = device_id };
-                    break :blk q;
-                }
+    lock.lock();
+    defer lock.unlock();
+    const p = findLocked(device_id) orelse blk: {
+        for (&pads) |*q| {
+            if (!q.in_use or q.idle()) {
+                q.* = .{ .in_use = true, .device_id = device_id };
+                break :blk q;
             }
-            break :blk null;
-        } orelse {
-            if (!builtin.is_test)
-                std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
-            refused_pending.store(true, .release);
-            return false;
-        };
-        p.setName(name_text);
-        p.guid = descriptorGuid(descriptor);
-        p.source_class = classifySources(sources);
-        p.type_hint = mapping.typeHintFromName(p.nameSlice());
-        p.toggle(true);
-    }
+        }
+        break :blk null;
+    } orelse {
+        if (!builtin.is_test)
+            std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+        refused_pending.store(true, .release);
+        return false;
+    };
+    p.setName(name_text);
+    // No descriptor, no identity: an empty one would give every such
+    // pad the same reconnect key.
+    p.guid = if (descriptor.len == 0) null else descriptorGuid(descriptor);
+    p.source_class = classifySources(sources);
+    p.type_hint = mapping.typeHintFromName(p.nameSlice());
     state.setDeviceQuirkByName(device_id, name_text);
+    p.toggle(true);
     return true;
 }
 
-/// The JNI glue lost a device (`device_removed`). Any thread.
+/// The JNI glue lost a device (`device_removed`). Any thread. The state
+/// record goes under the registry lock too, so a re-add of the same id
+/// racing this call cannot lose its fresh record.
 pub fn deviceRemoved(device_id: i32) void {
-    {
-        lock.lock();
-        defer lock.unlock();
-        const p = findLocked(device_id) orelse return;
-        p.toggle(false);
-    }
+    lock.lock();
+    defer lock.unlock();
+    const p = findLocked(device_id) orelse return;
+    p.toggle(false);
     state.removeDevice(device_id);
 }
 
@@ -330,7 +337,7 @@ const ndk = if (is_android) struct {
 
     // android_gamepad_jni.c
     extern fn labelle_gamepad_android_init(activity: ?*const anyopaque) void;
-    extern fn labelle_gamepad_android_poll() void;
+    extern fn labelle_gamepad_android_poll() c_int;
     extern fn labelle_gamepad_android_listener_active() c_int;
     extern fn labelle_gamepad_android_shutdown() void;
 } else struct {};
@@ -397,8 +404,9 @@ fn startJni() void {
 fn pollJni() void {
     if (comptime is_android) {
         if (!jni_started) return;
-        if (pollDue(ndk.labelle_gamepad_android_listener_active() != 0))
-            ndk.labelle_gamepad_android_poll();
+        const listener_active = ndk.labelle_gamepad_android_listener_active() != 0;
+        if (pollDue(listener_active))
+            pollDone(listener_active, ndk.labelle_gamepad_android_poll() != 0);
     }
 }
 
@@ -415,6 +423,14 @@ fn pollDue(listener_active: bool) bool {
     poll_countdown = POLL_EVERY_N_CALLS;
     refused_pending.store(false, .release);
     return true;
+}
+
+/// After a poll `pollDue` allowed: with the Java listener, a scan that did
+/// not complete may not have offered the refused device again, so ask for
+/// another one. Only ever sets the flag, so it cannot hide a refusal that
+/// happened meanwhile.
+fn pollDone(listener_active: bool, complete: bool) void {
+    if (listener_active and !complete) refused_pending.store(true, .release);
 }
 
 // ── The source contract ────────────────────────────────────────────────
@@ -750,6 +766,49 @@ test "android: input reads idle until the connect is delivered, then a held butt
     try testing.expectEqual(@as(f32, 0), axisValue(3, AXIS_COUNT));
 }
 
+test "android: a same-id reconnect reads idle until both edges are drained" {
+    fresh();
+    defer deinit();
+
+    _ = deviceAdded(13, PAD_SOURCES, "Pad", "d13");
+    _ = drain();
+    state.applyKey(13, AKEYCODE_BUTTON_A, true);
+    update();
+    try testing.expect(isButtonDown(13, btn(.right_face_down)));
+
+    deviceRemoved(13);
+    try testing.expect(deviceAdded(13, PAD_SOURCES, "Pad", "d13"));
+    // Disconnect and connect not delivered: nothing of the old connection shows.
+    try testing.expect(!isAvailable(13));
+    try testing.expect(!isButtonDown(13, btn(.right_face_down)));
+    update();
+    try testing.expect(!isButtonDown(13, btn(.right_face_down)));
+    try testing.expectEqual(@as(usize, 2), drain());
+    try testing.expect(isAvailable(13));
+}
+
+test "android: a pad with no descriptor has no guid" {
+    fresh();
+    defer deinit();
+
+    _ = deviceAdded(14, PAD_SOURCES, "Pad", "");
+    var evs: [1]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(@as(?[16]u8, null), evs[0].guid);
+}
+
+test "android: a pad's state record exists as soon as it is registered" {
+    fresh();
+    defer deinit();
+
+    try testing.expect(deviceAdded(15, PAD_SOURCES, "Pad", "d15"));
+    try testing.expect(isRegistered(15));
+    try testing.expect(state.connected(15));
+    deviceRemoved(15);
+    try testing.expect(!isRegistered(15));
+    try testing.expect(!state.connected(15));
+}
+
 test "android: a pad that drops and regains its sources between two updates starts from idle" {
     fresh();
     defer deinit();
@@ -914,4 +973,28 @@ test "android: without the Java listener, re-enumerate every POLL_EVERY_N_CALLS 
     var polls: usize = 0;
     for (0..3 * POLL_EVERY_N_CALLS + 3) |_| polls += @intFromBool(pollDue(false));
     try testing.expectEqual(@as(usize, 3), polls);
+}
+
+test "android: with the Java listener, an incomplete scan keeps the retry going" {
+    fresh();
+    defer deinit();
+
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(820 + i), PAD_SOURCES, "Pad", "d"));
+    _ = drain();
+    try testing.expect(!deviceAdded(920, PAD_SOURCES, "Ninth", "d920"));
+
+    // The retry scan fails: polling stays due (after the throttle).
+    try testing.expect(pollDue(true));
+    pollDone(true, false);
+    var polls: usize = 0;
+    for (0..POLL_EVERY_N_CALLS + 1) |_| polls += @intFromBool(pollDue(true));
+    try testing.expectEqual(@as(usize, 1), polls);
+
+    // A complete scan that accepted everything stops it.
+    pollDone(true, true);
+    for (0..2 * POLL_EVERY_N_CALLS) |_| try testing.expect(!pollDue(true));
+
+    // Without the listener the result changes nothing: polling is periodic.
+    pollDone(false, false);
+    try testing.expect(!refused_pending.load(.acquire));
 }
