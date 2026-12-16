@@ -19,11 +19,13 @@
     .params_schema = .{
         // Which platform source to compile in. `.auto` picks the native
         // source for the target (evdev on desktop Linux, XInput on Windows,
-        // the null source where none exists yet); `.none` compiles the null
-        // source everywhere; `.evdev` forces the Linux source (Linux-only)
-        // and `.xinput` the Windows one (Windows-only). More sources join
-        // this list as they ship (Epic labelle-toolkit/labelle-gamepad#1).
-        .{ .name = "source", .type = .@"enum", .values = .{ "auto", "none", "evdev", "xinput" }, .default = "auto" },
+        // GameController on macOS, iOS and tvOS, the null source where none
+        // exists yet); `.none` compiles the null source everywhere; `.evdev`
+        // forces the Linux source (Linux-only), `.xinput` the Windows one
+        // (Windows-only) and `.apple_gc` the Apple one (macOS, iOS, tvOS).
+        // More sources join this list as they ship (Epic
+        // labelle-toolkit/labelle-gamepad#1).
+        .{ .name = "source", .type = .@"enum", .values = .{ "auto", "none", "evdev", "xinput", "apple_gc" }, .default = "auto" },
         // SDL2 HIDAPI drivers (PlayStation / Switch pads). Only the SDL2
         // source reads it (labelle-toolkit/labelle-gamepad#6).
         .{ .name = "hidapi", .type = .bool, .default = false },
