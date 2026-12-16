@@ -17,7 +17,9 @@
 //!   `/Library/Frameworks` and Homebrew's `/opt/homebrew/lib` and
 //!   `/usr/local/lib`; never the current directory).
 //! * **Event-free.** The source never calls `SDL_PollEvent`, so it can run
-//!   next to a backend that owns SDL's event loop (the SDL render backend).
+//!   next to a backend that owns SDL's event loop (the SDL render backend),
+//!   as long as that backend uses the same dynamically loaded SDL2: a
+//!   statically linked SDL is a second, separate SDL instance.
 //!   Each refresh calls `SDL_GameControllerUpdate` (which also runs SDL's
 //!   device detection), then diffs the attached joysticks by instance id:
 //!   new game controllers are opened into the lowest free slot, and slots
@@ -91,6 +93,7 @@ pub fn supported(comptime target_os: std.Target.Os.Tag, comptime abi: std.Target
 const SDL_INIT_VIDEO: u32 = 0x00000020;
 const SDL_INIT_JOYSTICK: u32 = 0x00000200;
 const SDL_INIT_GAMECONTROLLER: u32 = 0x00002000;
+const SDL_INIT_EVENTS: u32 = 0x00004000;
 const SUBSYSTEMS = SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK;
 
 /// Event types the joystick and game controller subsystems push:
@@ -348,6 +351,14 @@ pub fn init() void {
         // through XInput instead.
         if (rawinputOff(os, sdl.SDL_WasInit(SDL_INIT_VIDEO) != 0))
             _ = sdl.SDL_SetHint("SDL_JOYSTICK_RAWINPUT", "0");
+        // GAMECONTROLLER implies EVENTS, and starting EVENTS installs SDL's
+        // SIGINT/SIGTERM handlers (SDL_QuitInit), which only queue an
+        // SDL_QUIT that this event-free source never reads: Ctrl+C and
+        // SIGTERM would stop ending the game. SDL reads this hint when
+        // EVENTS starts, so set it only when we are the one starting it; a
+        // host app that already runs SDL keeps its own signal setup.
+        if (sdl.SDL_WasInit(SDL_INIT_EVENTS) == 0 and sdl.SDL_WasInit(SDL_INIT_VIDEO) == 0)
+            _ = sdl.SDL_SetHint("SDL_NO_SIGNAL_HANDLERS", "1");
     }
     if (sdl.SDL_InitSubSystem(SUBSYSTEMS) != 0) {
         std.log.scoped(.gamepad).warn("SDL_InitSubSystem(GAMECONTROLLER) failed; SDL2 gamepads disabled", .{});
@@ -570,6 +581,7 @@ const Fake = struct {
     var video: bool = false;
     var hint: [2]u8 = .{ 0, 0 };
     var labels_hint: u8 = 0;
+    var no_signals_hint: u8 = 0;
     var init_rc: c_int = 0;
 
     fn plug(label: [:0]const u8) *Device {
@@ -599,6 +611,7 @@ const Fake = struct {
         const n = std.mem.span(key);
         if (std.mem.eql(u8, n, "SDL_JOYSTICK_HIDAPI")) hint[0] = v[0];
         if (std.mem.eql(u8, n, "SDL_GAMECONTROLLER_USE_BUTTON_LABELS")) labels_hint = v[0];
+        if (std.mem.eql(u8, n, "SDL_NO_SIGNAL_HANDLERS")) no_signals_hint = v[0];
         return 1;
     }
     fn initSub(_: u32) callconv(.c) c_int {
@@ -606,7 +619,9 @@ const Fake = struct {
     }
     fn quitSub(_: u32) callconv(.c) void {}
     fn wasInit(flags: u32) callconv(.c) u32 {
-        return if (flags == SDL_INIT_VIDEO and video) SDL_INIT_VIDEO else 0;
+        // Like SDL: video implies events.
+        const up: u32 = if (video) SDL_INIT_VIDEO | SDL_INIT_EVENTS else 0;
+        return flags & up;
     }
     fn flush(_: u32, _: u32) callconv(.c) void {
         flushes += 1;
@@ -647,18 +662,20 @@ const Fake = struct {
     }
 
     fn install() void {
-        installWith(0);
+        installWith(0, false);
     }
 
-    fn installWith(rc: c_int) void {
+    /// `with_video`: a host app already runs SDL video when `init()` runs.
+    fn installWith(rc: c_int, with_video: bool) void {
         deinit();
         devices = @splat(.{});
         next_id = 0;
         open_count = 0;
         flushes = 0;
-        video = false;
+        video = with_video;
         hint = .{ 0, 0 };
         labels_hint = 0;
+        no_signals_hint = 0;
         init_rc = rc;
         sdl_api = .{
             .SDL_SetHint = &setHint,
@@ -925,6 +942,14 @@ test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
     try testing.expectEqual(@as(i32, 0), Fake.open_count);
 }
 
+test "sdl2: SDL's signal handlers are off only when we start SDL ourselves" {
+    Fake.install();
+    try testing.expectEqual(@as(u8, '1'), Fake.no_signals_hint);
+    Fake.installWith(0, true); // a host app owns SDL video (and events)
+    defer deinit();
+    try testing.expectEqual(@as(u8, 0), Fake.no_signals_hint);
+}
+
 test "sdl2: RawInput is turned off on Windows only without SDL video" {
     try testing.expect(rawinputOff(.windows, false));
     try testing.expect(!rawinputOff(.windows, true));
@@ -933,7 +958,7 @@ test "sdl2: RawInput is turned off on Windows only without SDL video" {
 }
 
 test "sdl2: a failed SDL init reads idle" {
-    Fake.installWith(-1);
+    Fake.installWith(-1, false);
     defer deinit();
     _ = Fake.plug("Pad A");
     try testing.expectEqual(@as(usize, 0), drain());

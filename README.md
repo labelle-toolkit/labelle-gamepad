@@ -166,8 +166,10 @@ Windows game sees PlayStation and Switch pads.
   current directory). Without it the source
   logs one warning and sees no controller.
 - **Event-free.** It never calls `SDL_PollEvent`, so it can run next to the
-  SDL render backend, which owns SDL's event loop. It detects hotplug by
-  diffing SDL's joystick list every frame.
+  SDL render backend, which owns SDL's event loop. This only holds when the
+  backend uses the same dynamically loaded SDL2; a statically linked SDL is
+  a second, separate SDL instance. It detects hotplug by diffing SDL's
+  joystick list every frame.
 - **On Windows without an SDL window**, it turns off SDL's RawInput driver,
   which is fed by window messages nobody pumps here; SDL then reads Xbox
   pads through XInput.
