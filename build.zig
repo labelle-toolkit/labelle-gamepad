@@ -15,7 +15,9 @@ const std = @import("std");
 ///   zig build probe            install zig-out/bin/evdev-probe, the runtime
 ///                              probe: Linux uinput check
 ///                              (tools/run_detection_check.sh), and on
-///                              Windows the XInput source
+///                              Windows the XInput source. -Dprobe-source=sdl2
+///                              (and -Dprobe-hidapi) builds it against
+///                              another source
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -33,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const t = target.result;
     const needs_libc = t.os.tag == .linux and t.abi != .android and t.abi != .androideabi;
 
-    const gamepad_mod = b.addModule("labelle_gamepad", .{
+    _ = b.addModule("labelle_gamepad", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -91,18 +93,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
 
     // Runtime probe: the plugin's public API against uinput pads on Linux,
-    // and against real or virtual XInput pads on Windows.
-    const probe = b.addExecutable(.{
-        .name = "evdev-probe",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/evdev_probe.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "gamepad", .module = gamepad_mod },
-            },
-        }),
-    });
+    // and against real or virtual XInput pads on Windows. -Dprobe-source
+    // picks the source it is built with, like `.params` in a game.
+    const probe_source = b.option([]const u8, "probe-source", "`.source` the probe is built with (default auto)") orelse "auto";
+    const probe_hidapi = b.option(bool, "probe-hidapi", "`.hidapi` the probe is built with (default false)") orelse false;
+    const probe = addProbe(b, "evdev-probe", target, optimize, needs_libc, probe_source, probe_hidapi);
     const probe_step = b.step("probe", "Install the runtime probe (Linux uinput check, Windows XInput)");
     probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
 
@@ -110,4 +105,52 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&unit_tests.step);
     check_step.dependOn(&api_tests.step);
     check_step.dependOn(&probe.step);
+    // The opt-in SDL2 source, compiled with its real loader where it is
+    // selectable.
+    // Same rule as `sdl2.supported` in src/sources/sdl2.zig.
+    const sdl2_target = switch (t.os.tag) {
+        .windows, .macos => true,
+        .linux => t.abi != .android and t.abi != .androideabi,
+        else => false,
+    };
+    if (sdl2_target) {
+        check_step.dependOn(&addProbe(b, "sdl2-probe", target, optimize, needs_libc, "sdl2", false).step);
+    }
+}
+
+/// The probe executable, against a `plugin_params` built from `source` and
+/// `hidapi`.
+fn addProbe(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    needs_libc: bool,
+    source: []const u8,
+    hidapi: bool,
+) *std.Build.Step.Compile {
+    const params = b.addWriteFiles().add(b.fmt("{s}_params.zig", .{name}), b.fmt(
+        "pub const Source = enum {{ auto, none, evdev, xinput, sdl2 }};\n" ++
+            "pub const source: Source = .{s};\n" ++
+            "pub const hidapi: bool = {};\n" ++
+            "pub const max_players: i64 = 8;\n",
+        .{ source, hidapi },
+    ));
+    const params_mod = b.createModule(.{ .root_source_file = params, .target = target, .optimize = optimize });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (needs_libc) true else null,
+        .imports = &.{.{ .name = "plugin_params", .module = params_mod }},
+    });
+    return b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/evdev_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "gamepad", .module = mod }},
+        }),
+    });
 }

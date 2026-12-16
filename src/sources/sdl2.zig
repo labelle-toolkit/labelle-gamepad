@@ -1,0 +1,830 @@
+//! Opt-in desktop gamepad source: SDL2's GameController API, loaded at
+//! runtime (labelle-toolkit/labelle-gamepad#6).
+//!
+//! Selected only with `.params = .{ .source = .sdl2 }`, on Windows, desktop
+//! Linux and macOS. It covers what the native sources leave out, mainly
+//! PlayStation and Switch pads on Windows, where `.auto` is XInput (Epic
+//! labelle-toolkit/labelle-gamepad#1, Q1). Moved from labelle-sdl-gamepad,
+//! with two changes from the Epic (Q2):
+//!
+//! * **No link-time dependency.** `init()` loads SDL2 at runtime and
+//!   resolves every function it uses; with no SDL2, or one missing a symbol,
+//!   the source reads idle and logs one warning. The game ships SDL2 itself:
+//!   `SDL2.dll` next to the executable (or in System32; the current
+//!   directory is never searched), `libSDL2-2.0.so.0` on Linux,
+//!   `libSDL2-2.0.0.dylib` or `SDL2.framework` on macOS.
+//! * **Event-free.** The source never calls `SDL_PollEvent`, so it can run
+//!   next to a backend that owns SDL's event loop (the SDL render backend).
+//!   Each refresh calls `SDL_GameControllerUpdate` (which also runs SDL's
+//!   device detection), then diffs the attached joysticks by instance id:
+//!   new game controllers are opened into the lowest free slot, and slots
+//!   whose controller reports detached are closed. When no SDL video
+//!   subsystem is up, nobody else drains SDL's queue, so the source flushes
+//!   the joystick and controller events itself to keep it bounded.
+//!
+//! Slots, edges and state follow the XInput source: connect and disconnect
+//! become `GamepadEvent`s with the edge-ack invariant, undelivered
+//! transitions are kept per slot, and a pad reads idle until its connect is
+//! delivered. Buttons use the physical layout (the bottom face button is
+//! `right_face_down` whatever its label), sticks are in [-1, 1] with +Y down
+//! (SDL's own convention), triggers in [0, 1], and a trigger past
+//! `TRIGGER_BUTTON_THRESHOLD` also reads as its `*_trigger_2` button. Names,
+//! the type hint and SDL's 16-byte joystick GUID come from SDL.
+//!
+//! `.hidapi = true` turns on SDL's HIDAPI drivers (raw-HID decoding of
+//! Switch and some PlayStation pads). It is off by default because its
+//! device init can block for seconds on connect. On Windows, with no SDL
+//! window, the source also turns off SDL's RawInput driver: it is fed by
+//! window messages nobody pumps in event-free mode, so Xbox pads would
+//! never update; SDL then reads them through XInput. Hints are only set
+//! when the source is the first to start SDL's joystick subsystem.
+//!
+//! Opening a controller can take SDL a while: on Windows, connecting a
+//! DirectInput pad (a DualShock 4, say) re-enumerates devices, which was
+//! measured at up to ~0.3 s in the frame that sees it. Steady-state frames
+//! cost about 0.3 ms.
+//!
+//! Everything runs on the caller's thread. On every target the file
+//! compiles, and its logic is unit-tested on every host against a fake SDL.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const params = @import("plugin_params");
+
+const types = @import("../types.zig");
+const mapping = @import("../mapping.zig");
+const GamepadEvent = types.GamepadEvent;
+const GamepadDescription = types.GamepadDescription;
+const Button = types.Button;
+const Axis = types.Axis;
+
+pub const name = "sdl2";
+
+/// Controllers tracked at once.
+pub const MAX_PADS: u32 = 8;
+
+/// `.hidapi` param: SDL's HIDAPI drivers on (see the file comment).
+pub const hidapi: bool = if (@hasDecl(params, "hidapi")) params.hidapi else false;
+
+const MAX_CANONICAL_BUTTON = mapping.MAX_CANONICAL_BUTTON;
+const AXIS_COUNT = mapping.AXIS_COUNT;
+
+const os = builtin.target.os.tag;
+const is_windows = os == .windows;
+
+/// Targets that may select this source (`source.zig`).
+pub fn supported(comptime target_os: std.Target.Os.Tag, comptime abi: std.Target.Abi) bool {
+    return switch (target_os) {
+        .windows, .macos => true,
+        .linux => abi != .android and abi != .androideabi,
+        else => false,
+    };
+}
+
+// ── SDL2 ABI (SDL.h, SDL_gamecontroller.h) ─────────────────────────────
+
+const SDL_INIT_VIDEO: u32 = 0x00000020;
+const SDL_INIT_JOYSTICK: u32 = 0x00000200;
+const SDL_INIT_GAMECONTROLLER: u32 = 0x00002000;
+const SUBSYSTEMS = SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK;
+
+/// Event types the joystick and game controller subsystems push:
+/// SDL_JOYAXISMOTION (0x600) through the controller sensor and touchpad
+/// events (0x65x).
+const SDL_JOYSTICK_EVENTS_FIRST: u32 = 0x600;
+const SDL_JOYSTICK_EVENTS_LAST: u32 = 0x6FF;
+
+pub const SDL_CONTROLLER_BUTTON_A: c_int = 0;
+pub const SDL_CONTROLLER_BUTTON_B: c_int = 1;
+pub const SDL_CONTROLLER_BUTTON_X: c_int = 2;
+pub const SDL_CONTROLLER_BUTTON_Y: c_int = 3;
+pub const SDL_CONTROLLER_BUTTON_BACK: c_int = 4;
+pub const SDL_CONTROLLER_BUTTON_GUIDE: c_int = 5;
+pub const SDL_CONTROLLER_BUTTON_START: c_int = 6;
+pub const SDL_CONTROLLER_BUTTON_LEFTSTICK: c_int = 7;
+pub const SDL_CONTROLLER_BUTTON_RIGHTSTICK: c_int = 8;
+pub const SDL_CONTROLLER_BUTTON_LEFTSHOULDER: c_int = 9;
+pub const SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: c_int = 10;
+pub const SDL_CONTROLLER_BUTTON_DPAD_UP: c_int = 11;
+pub const SDL_CONTROLLER_BUTTON_DPAD_DOWN: c_int = 12;
+pub const SDL_CONTROLLER_BUTTON_DPAD_LEFT: c_int = 13;
+pub const SDL_CONTROLLER_BUTTON_DPAD_RIGHT: c_int = 14;
+
+pub const SDL_CONTROLLER_AXIS_LEFTX: c_int = 0;
+pub const SDL_CONTROLLER_AXIS_LEFTY: c_int = 1;
+pub const SDL_CONTROLLER_AXIS_RIGHTX: c_int = 2;
+pub const SDL_CONTROLLER_AXIS_RIGHTY: c_int = 3;
+pub const SDL_CONTROLLER_AXIS_TRIGGERLEFT: c_int = 4;
+pub const SDL_CONTROLLER_AXIS_TRIGGERRIGHT: c_int = 5;
+
+pub const Controller = opaque {};
+pub const JoystickGUID = extern struct { data: [16]u8 };
+
+/// The SDL2 functions the source uses, resolved by name at `init()`.
+/// Field names are the exported symbol names.
+pub const Api = struct {
+    SDL_SetHint: *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) c_int,
+    SDL_InitSubSystem: *const fn (u32) callconv(.c) c_int,
+    SDL_QuitSubSystem: *const fn (u32) callconv(.c) void,
+    SDL_WasInit: *const fn (u32) callconv(.c) u32,
+    SDL_FlushEvents: *const fn (u32, u32) callconv(.c) void,
+    SDL_GameControllerUpdate: *const fn () callconv(.c) void,
+    SDL_NumJoysticks: *const fn () callconv(.c) c_int,
+    SDL_IsGameController: *const fn (c_int) callconv(.c) c_int,
+    SDL_JoystickGetDeviceInstanceID: *const fn (c_int) callconv(.c) i32,
+    SDL_JoystickGetDeviceGUID: *const fn (c_int) callconv(.c) JoystickGUID,
+    SDL_GameControllerOpen: *const fn (c_int) callconv(.c) ?*Controller,
+    SDL_GameControllerClose: *const fn (*Controller) callconv(.c) void,
+    SDL_GameControllerGetAttached: *const fn (*Controller) callconv(.c) c_int,
+    SDL_GameControllerName: *const fn (*Controller) callconv(.c) ?[*:0]const u8,
+    SDL_GameControllerGetButton: *const fn (*Controller, c_int) callconv(.c) u8,
+    SDL_GameControllerGetAxis: *const fn (*Controller, c_int) callconv(.c) i16,
+};
+
+// ── Mapping ────────────────────────────────────────────────────────────
+
+/// SDL button → canonical button, physical positions (A is the bottom face
+/// button on every pad SDL maps, whatever is printed on it).
+const button_map = [_]struct { sdl: c_int, button: Button }{
+    .{ .sdl = SDL_CONTROLLER_BUTTON_DPAD_UP, .button = .left_face_up },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_DPAD_RIGHT, .button = .left_face_right },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_DPAD_DOWN, .button = .left_face_down },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_DPAD_LEFT, .button = .left_face_left },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_Y, .button = .right_face_up },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_B, .button = .right_face_right },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_A, .button = .right_face_down },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_X, .button = .right_face_left },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_LEFTSHOULDER, .button = .left_trigger_1 },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, .button = .right_trigger_1 },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_BACK, .button = .middle_left },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_GUIDE, .button = .middle },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_START, .button = .middle_right },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_LEFTSTICK, .button = .left_thumb },
+    .{ .sdl = SDL_CONTROLLER_BUTTON_RIGHTSTICK, .button = .right_thumb },
+};
+
+/// SDL axis → canonical axis. SDL's +Y is already down.
+const axis_map = [_]struct { sdl: c_int, axis: Axis }{
+    .{ .sdl = SDL_CONTROLLER_AXIS_LEFTX, .axis = .left_x },
+    .{ .sdl = SDL_CONTROLLER_AXIS_LEFTY, .axis = .left_y },
+    .{ .sdl = SDL_CONTROLLER_AXIS_RIGHTX, .axis = .right_x },
+    .{ .sdl = SDL_CONTROLLER_AXIS_RIGHTY, .axis = .right_y },
+    .{ .sdl = SDL_CONTROLLER_AXIS_TRIGGERLEFT, .axis = .left_trigger },
+    .{ .sdl = SDL_CONTROLLER_AXIS_TRIGGERRIGHT, .axis = .right_trigger },
+};
+
+/// A raw SDL axis sample, normalized: sticks to [-1, 1] (each sign by its
+/// own magnitude, so both ends are exact and 0 stays 0), triggers to [0, 1].
+pub fn normalizeAxis(raw: i16, is_trigger: bool) f32 {
+    const v: f32 = @floatFromInt(raw);
+    if (is_trigger) return if (v <= 0) 0 else @min(v / 32767.0, 1.0);
+    if (v >= 0) return @min(v / 32767.0, 1.0);
+    return @max(v / 32768.0, -1.0);
+}
+
+fn isTrigger(a: Axis) bool {
+    return a == .left_trigger or a == .right_trigger;
+}
+
+// ── Runtime loading ────────────────────────────────────────────────────
+
+const win = struct {
+    const HMODULE = *opaque {};
+    /// The application directory, System32 and `AddDllDirectory` paths;
+    /// never the current directory.
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x00001000;
+    extern "kernel32" fn LoadLibraryExW(file_name: [*:0]const u16, file: ?*anyopaque, flags: u32) callconv(.winapi) ?HMODULE;
+    extern "kernel32" fn GetProcAddress(module: HMODULE, proc: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+    extern "kernel32" fn FreeLibrary(module: HMODULE) callconv(.winapi) i32;
+};
+
+/// Library names tried in order, per OS.
+const lib_names: []const [:0]const u8 = switch (os) {
+    .windows => &.{"SDL2.dll"},
+    .macos => &.{ "libSDL2-2.0.0.dylib", "libSDL2.dylib", "@executable_path/../Frameworks/SDL2.framework/SDL2", "SDL2.framework/SDL2" },
+    else => &.{ "libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so" },
+};
+
+/// A real dlopen exists (see `linux.zig`: without libc, or on static musl,
+/// std.DynLib is Zig's ELF loader, which can't load SDL2).
+const can_dlopen = switch (os) {
+    .macos => true,
+    .linux => builtin.link_libc and !(builtin.abi.isMusl() and builtin.link_mode == .static) and
+        builtin.abi != .android and builtin.abi != .androideabi,
+    else => false,
+};
+
+const Library = if (is_windows) win.HMODULE else if (can_dlopen) std.DynLib else void;
+
+const Loaded = struct { api: Api, lib: Library };
+
+fn resolve(lib: anytype, comptime lookup: anytype) ?Api {
+    var out: Api = undefined;
+    const info = @typeInfo(Api).@"struct";
+    inline for (info.field_names, info.field_types) |field_name, FieldType| {
+        @field(out, field_name) = lookup(lib, FieldType, field_name) orelse return null;
+    }
+    return out;
+}
+
+fn winLookup(module: win.HMODULE, comptime T: type, comptime sym: [:0]const u8) ?T {
+    const p = win.GetProcAddress(module, sym) orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+fn dynLookup(lib: *std.DynLib, comptime T: type, comptime sym: [:0]const u8) ?T {
+    return lib.lookup(T, sym);
+}
+
+fn loadSdl() ?Loaded {
+    if (comptime is_windows) {
+        inline for (lib_names) |lib_name| {
+            const wide = comptime std.unicode.utf8ToUtf16LeStringLiteral(lib_name);
+            if (win.LoadLibraryExW(wide.ptr, null, win.LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) |module| {
+                if (resolve(module, winLookup)) |api| return .{ .api = api, .lib = module };
+                _ = win.FreeLibrary(module);
+            }
+        }
+        return null;
+    } else if (comptime can_dlopen) {
+        for (lib_names) |lib_name| {
+            var lib = std.DynLib.open(lib_name) catch continue;
+            if (resolve(&lib, dynLookup)) |api| return .{ .api = api, .lib = lib };
+            lib.close();
+        }
+        return null;
+    } else return null;
+}
+
+fn unloadSdl(lib: *Library) void {
+    if (comptime is_windows) {
+        _ = win.FreeLibrary(lib.*);
+    } else if (comptime can_dlopen) {
+        lib.close();
+    }
+}
+
+// ── State ──────────────────────────────────────────────────────────────
+
+const Pad = struct {
+    /// Open controller; null while the slot is free.
+    controller: ?*Controller = null,
+    /// SDL joystick instance id of `controller`.
+    instance_id: i32 = -1,
+    /// What `pollEvents` last delivered for this slot (edge-ack state).
+    reported: bool = false,
+    /// Open/close transitions not delivered yet: 0, 1 or 2. `reported`
+    /// toggled `pending` times equals "controller is open"; past 2 a full
+    /// cycle is folded away, keeping the parity.
+    pending: u8 = 0,
+    name_buf: [types.NAME_CAPACITY]u8 = undefined,
+    name_len: usize = 0,
+    guid: ?[16]u8 = null,
+    prev_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
+    cur_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
+    axes: [AXIS_COUNT]f32 = @splat(0),
+
+    fn nameSlice(p: *const Pad) []const u8 {
+        return p.name_buf[0..p.name_len];
+    }
+
+    fn toggled(p: *Pad) void {
+        p.pending = if (p.pending == 2) 1 else p.pending + 1;
+    }
+};
+
+var pads: [MAX_PADS]Pad = @splat(.{});
+var sdl_api: ?Api = null;
+var sdl_lib: ?Library = null;
+var started: bool = false;
+var initialized: bool = false;
+
+pub fn init() void {
+    if (initialized) return;
+    initialized = true;
+    if (sdl_api == null) {
+        const loaded = loadSdl() orelse {
+            if (comptime supported(os, builtin.abi))
+                std.log.scoped(.gamepad).warn("SDL2 not found (or too old: 2.0.6+ needed); SDL2 gamepads disabled", .{});
+            return;
+        };
+        sdl_api = loaded.api;
+        sdl_lib = loaded.lib;
+    }
+    const sdl = sdl_api.?;
+    if (sdl.SDL_WasInit(SDL_INIT_JOYSTICK) == 0) {
+        _ = sdl.SDL_SetHint("SDL_JOYSTICK_HIDAPI", if (hidapi) "1" else "0");
+        // SDL's RawInput driver (Xbox pads on Windows) is fed by window
+        // messages, which only SDL's video event loop pumps. Without it,
+        // Xbox pads plugged in later are never seen and the state of those
+        // present at start never changes; with RawInput off, SDL reads them
+        // through XInput instead.
+        if (rawinputOff(os, sdl.SDL_WasInit(SDL_INIT_VIDEO) != 0))
+            _ = sdl.SDL_SetHint("SDL_JOYSTICK_RAWINPUT", "0");
+    }
+    if (sdl.SDL_InitSubSystem(SUBSYSTEMS) != 0) {
+        std.log.scoped(.gamepad).warn("SDL_InitSubSystem(GAMECONTROLLER) failed; SDL2 gamepads disabled", .{});
+        return;
+    }
+    started = true;
+}
+
+pub fn deinit() void {
+    if (sdl_api) |sdl| {
+        for (&pads) |*p| {
+            if (p.controller) |c| sdl.SDL_GameControllerClose(c);
+        }
+        if (started) sdl.SDL_QuitSubSystem(SUBSYSTEMS);
+    }
+    if (sdl_lib) |*l| unloadSdl(l);
+    sdl_lib = null;
+    sdl_api = null;
+    pads = @splat(.{});
+    started = false;
+    initialized = false;
+}
+
+/// The RawInput joystick driver is turned off when SDL's video event loop
+/// is not running (Windows only; the hint does nothing elsewhere).
+fn rawinputOff(target_os: std.Target.Os.Tag, video_running: bool) bool {
+    return target_os == .windows and !video_running;
+}
+
+fn slotForInstance(id: i32) ?usize {
+    for (pads, 0..) |p, i| {
+        if (p.controller != null and p.instance_id == id) return i;
+    }
+    return null;
+}
+
+/// Lowest free slot, preferring one with no undelivered edge, so a new pad
+/// does not inherit a slot whose disconnect the game has not seen yet.
+fn freeSlot() ?usize {
+    var fallback: ?usize = null;
+    for (pads, 0..) |p, i| {
+        if (p.controller != null) continue;
+        if (p.pending == 0 and !p.reported) return i;
+        if (fallback == null) fallback = i;
+    }
+    return fallback;
+}
+
+/// Pump SDL's controller state and device detection, close detached pads
+/// and open new ones. Hotplug state only; `update()` derives the frame.
+fn refresh() void {
+    if (!started) return;
+    const sdl = sdl_api.?;
+    sdl.SDL_GameControllerUpdate();
+    if (sdl.SDL_WasInit(SDL_INIT_VIDEO) == 0)
+        sdl.SDL_FlushEvents(SDL_JOYSTICK_EVENTS_FIRST, SDL_JOYSTICK_EVENTS_LAST);
+
+    for (&pads) |*p| {
+        const c = p.controller orelse continue;
+        if (sdl.SDL_GameControllerGetAttached(c) != 0) continue;
+        sdl.SDL_GameControllerClose(c);
+        p.controller = null;
+        p.instance_id = -1;
+        p.toggled();
+    }
+
+    const n = sdl.SDL_NumJoysticks();
+    var i: c_int = 0;
+    while (i < n) : (i += 1) {
+        if (sdl.SDL_IsGameController(i) == 0) continue;
+        const id = sdl.SDL_JoystickGetDeviceInstanceID(i);
+        if (id < 0 or slotForInstance(id) != null) continue;
+        const slot = freeSlot() orelse return;
+        const c = sdl.SDL_GameControllerOpen(i) orelse continue;
+        const p = &pads[slot];
+        p.controller = c;
+        p.instance_id = id;
+        const label: []const u8 = if (sdl.SDL_GameControllerName(c)) |s| std.mem.span(s) else "";
+        p.name_len = @min(label.len, p.name_buf.len);
+        @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
+        const g = sdl.SDL_JoystickGetDeviceGUID(i).data;
+        p.guid = if (std.mem.allEqual(u8, &g, 0)) null else g;
+        p.toggled();
+    }
+}
+
+/// Drain hotplug edges: every undelivered transition of every slot, in
+/// order. A slot's delivered state advances only when its event fits in
+/// `out`, so an edge that doesn't fit re-fires next call.
+pub fn pollEvents(out: []GamepadEvent) usize {
+    if (!initialized) init();
+    refresh();
+    var written: usize = 0;
+    for (&pads, 0..) |*p, i| {
+        while (p.pending > 0) : (p.pending -= 1) {
+            if (written == out.len) return written;
+            const slot: u32 = @intCast(i);
+            const connecting = !p.reported;
+            if (connecting) {
+                var ev = GamepadEvent.connected(slot, p.nameSlice());
+                ev.guid = p.guid;
+                ev.source_class = .gamepad;
+                ev.type_hint = mapping.typeHintFromName(p.nameSlice());
+                out[written] = ev;
+            } else {
+                out[written] = GamepadEvent.disconnected(slot);
+            }
+            written += 1;
+            p.reported = connecting;
+        }
+    }
+    return written;
+}
+
+/// Snapshot of the open controllers, current even before the first frame.
+/// The hotplug edge-ack state is left to `pollEvents`.
+pub fn describe(out: []GamepadDescription) usize {
+    if (!initialized) init();
+    refresh();
+    var n: usize = 0;
+    for (&pads, 0..) |*p, i| {
+        if (n == out.len) break;
+        if (p.controller == null) continue;
+        var d = GamepadDescription{
+            .slot = @intCast(i),
+            .connected = true,
+            .guid = p.guid,
+            .source_class = .gamepad,
+            .type_hint = mapping.typeHintFromName(p.nameSlice()),
+        };
+        d.setName(p.nameSlice());
+        out[n] = d;
+        n += 1;
+    }
+    return n;
+}
+
+/// Once per frame: rotate the edge snapshots, pump SDL, and read buttons
+/// and axes. A pad reads idle until its connect has been delivered, so a
+/// held button reads as a press only once the game knows the controller.
+pub fn update() void {
+    if (!initialized) init();
+    for (&pads) |*p| p.prev_buttons = p.cur_buttons;
+    refresh();
+    for (&pads) |*p| {
+        p.cur_buttons = @splat(false);
+        p.axes = @splat(0);
+        if (!live(p)) continue;
+        const sdl = sdl_api.?;
+        const c = p.controller.?;
+        for (button_map) |m| {
+            if (sdl.SDL_GameControllerGetButton(c, m.sdl) != 0) p.cur_buttons[mapping.buttonCode(m.button)] = true;
+        }
+        for (axis_map) |m| {
+            p.axes[mapping.axisCode(m.axis)] = normalizeAxis(sdl.SDL_GameControllerGetAxis(c, m.sdl), isTrigger(m.axis));
+        }
+        if (p.axes[mapping.axisCode(.left_trigger)] >= mapping.TRIGGER_BUTTON_THRESHOLD)
+            p.cur_buttons[mapping.buttonCode(.left_trigger_2)] = true;
+        if (p.axes[mapping.axisCode(.right_trigger)] >= mapping.TRIGGER_BUTTON_THRESHOLD)
+            p.cur_buttons[mapping.buttonCode(.right_trigger_2)] = true;
+    }
+}
+
+/// Open now, and its connect delivered.
+fn live(p: *const Pad) bool {
+    return p.controller != null and p.reported;
+}
+
+pub fn isAvailable(slot: u32) bool {
+    if (slot >= MAX_PADS) return false;
+    return live(&pads[slot]);
+}
+
+pub fn isButtonDown(slot: u32, button: u32) bool {
+    if (slot >= MAX_PADS or button > MAX_CANONICAL_BUTTON) return false;
+    const p = &pads[slot];
+    return live(p) and p.cur_buttons[button];
+}
+
+pub fn isButtonPressed(slot: u32, button: u32) bool {
+    if (slot >= MAX_PADS or button > MAX_CANONICAL_BUTTON) return false;
+    const p = &pads[slot];
+    return live(p) and p.cur_buttons[button] and !p.prev_buttons[button];
+}
+
+pub fn axisValue(slot: u32, axis: u32) f32 {
+    if (slot >= MAX_PADS or axis >= AXIS_COUNT) return 0;
+    const p = &pads[slot];
+    return if (live(p)) p.axes[axis] else 0;
+}
+
+// ── Tests (every host, against a fake SDL) ─────────────────────────────
+
+const testing = std.testing;
+
+const Fake = struct {
+    const Device = struct {
+        present: bool = false,
+        id: i32 = 0,
+        is_gc: bool = true,
+        label: [:0]const u8 = "Fake Pad",
+        guid: [16]u8 = @splat(0),
+        buttons: [15]u8 = @splat(0),
+        axes: [6]i16 = @splat(0),
+    };
+    var devices: [10]Device = @splat(.{});
+    var next_id: i32 = 0;
+    var open_count: i32 = 0;
+    var flushes: u32 = 0;
+    var video: bool = false;
+    var hint: [2]u8 = .{ 0, 0 };
+    var init_rc: c_int = 0;
+
+    fn plug(label: [:0]const u8) *Device {
+        for (&devices) |*d| {
+            if (d.present) continue;
+            d.* = .{ .present = true, .id = next_id, .label = label };
+            next_id += 1;
+            return d;
+        }
+        unreachable;
+    }
+    /// The `index`-th present device (SDL's device index).
+    fn byIndex(index: c_int) ?*Device {
+        var k: c_int = 0;
+        for (&devices) |*d| {
+            if (!d.present) continue;
+            if (k == index) return d;
+            k += 1;
+        }
+        return null;
+    }
+    fn dev(c: *Controller) *Device {
+        return @ptrCast(@alignCast(c));
+    }
+
+    fn setHint(_: [*:0]const u8, v: [*:0]const u8) callconv(.c) c_int {
+        hint[0] = v[0];
+        return 1;
+    }
+    fn initSub(_: u32) callconv(.c) c_int {
+        return init_rc;
+    }
+    fn quitSub(_: u32) callconv(.c) void {}
+    fn wasInit(flags: u32) callconv(.c) u32 {
+        return if (flags == SDL_INIT_VIDEO and video) SDL_INIT_VIDEO else 0;
+    }
+    fn flush(_: u32, _: u32) callconv(.c) void {
+        flushes += 1;
+    }
+    fn gcUpdate() callconv(.c) void {}
+    fn numJoysticks() callconv(.c) c_int {
+        var n: c_int = 0;
+        for (devices) |d| n += @intFromBool(d.present);
+        return n;
+    }
+    fn isGc(i: c_int) callconv(.c) c_int {
+        return @intFromBool((byIndex(i) orelse return 0).is_gc);
+    }
+    fn instanceId(i: c_int) callconv(.c) i32 {
+        return (byIndex(i) orelse return -1).id;
+    }
+    fn deviceGuid(i: c_int) callconv(.c) JoystickGUID {
+        return .{ .data = (byIndex(i) orelse return .{ .data = @splat(0) }).guid };
+    }
+    fn open(i: c_int) callconv(.c) ?*Controller {
+        open_count += 1;
+        return @ptrCast(byIndex(i) orelse return null);
+    }
+    fn close(_: *Controller) callconv(.c) void {
+        open_count -= 1;
+    }
+    fn attached(c: *Controller) callconv(.c) c_int {
+        return @intFromBool(dev(c).present);
+    }
+    fn gcName(c: *Controller) callconv(.c) ?[*:0]const u8 {
+        return dev(c).label.ptr;
+    }
+    fn getButton(c: *Controller, b: c_int) callconv(.c) u8 {
+        return dev(c).buttons[@intCast(b)];
+    }
+    fn getAxis(c: *Controller, a: c_int) callconv(.c) i16 {
+        return dev(c).axes[@intCast(a)];
+    }
+
+    fn install() void {
+        installWith(0);
+    }
+
+    fn installWith(rc: c_int) void {
+        deinit();
+        devices = @splat(.{});
+        next_id = 0;
+        open_count = 0;
+        flushes = 0;
+        video = false;
+        hint = .{ 0, 0 };
+        init_rc = rc;
+        sdl_api = .{
+            .SDL_SetHint = &setHint,
+            .SDL_InitSubSystem = &initSub,
+            .SDL_QuitSubSystem = &quitSub,
+            .SDL_WasInit = &wasInit,
+            .SDL_FlushEvents = &flush,
+            .SDL_GameControllerUpdate = &gcUpdate,
+            .SDL_NumJoysticks = &numJoysticks,
+            .SDL_IsGameController = &isGc,
+            .SDL_JoystickGetDeviceInstanceID = &instanceId,
+            .SDL_JoystickGetDeviceGUID = &deviceGuid,
+            .SDL_GameControllerOpen = &open,
+            .SDL_GameControllerClose = &close,
+            .SDL_GameControllerGetAttached = &attached,
+            .SDL_GameControllerName = &gcName,
+            .SDL_GameControllerGetButton = &getButton,
+            .SDL_GameControllerGetAxis = &getAxis,
+        };
+        init();
+    }
+};
+
+fn drain() usize {
+    var evs: [16]GamepadEvent = undefined;
+    return pollEvents(&evs);
+}
+
+fn btn(b: Button) u32 {
+    return mapping.buttonCode(b);
+}
+
+fn ax(a: Axis) u32 {
+    return mapping.axisCode(a);
+}
+
+test "sdl2: supported only on desktop targets" {
+    try testing.expect(supported(.windows, .gnu));
+    try testing.expect(supported(.macos, .none));
+    try testing.expect(supported(.linux, .gnu));
+    try testing.expect(!supported(.linux, .android));
+    try testing.expect(!supported(.emscripten, .none));
+    try testing.expect(!supported(.ios, .none));
+}
+
+test "sdl2: every SDL button maps to its physical canonical button" {
+    var seen: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false);
+    for (button_map) |m| {
+        const code = mapping.buttonCode(m.button);
+        try testing.expect(!seen[code]);
+        seen[code] = true;
+    }
+    // Every canonical button but the two synthesized triggers has a source.
+    for (seen, 0..) |s, code| {
+        if (code == 0 or code == btn(.left_trigger_2) or code == btn(.right_trigger_2)) continue;
+        try testing.expect(s);
+    }
+}
+
+test "sdl2: axes normalize with exact ends; triggers rest at 0" {
+    try testing.expectEqual(@as(f32, 0), normalizeAxis(0, false));
+    try testing.expectEqual(@as(f32, 1), normalizeAxis(32767, false));
+    try testing.expectEqual(@as(f32, -1), normalizeAxis(-32768, false));
+    try testing.expectEqual(@as(f32, 1), normalizeAxis(32767, true));
+    try testing.expectEqual(@as(f32, 0), normalizeAxis(-5000, true));
+}
+
+test "sdl2: pads present at start connect, with name, type and guid" {
+    Fake.install();
+    defer deinit();
+
+    const d = Fake.plug("DualSense Wireless Controller");
+    d.guid[0] = 0x05;
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(u32, 0), evs[0].slot);
+    try testing.expectEqualStrings("DualSense Wireless Controller", evs[0].nameSlice());
+    try testing.expectEqual(types.TypeHint.playstation, evs[0].type_hint);
+    try testing.expectEqual(types.SourceClass.gamepad, evs[0].source_class);
+    try testing.expectEqual(@as(u8, 0x05), evs[0].guid.?[0]);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+
+    var descs: [4]GamepadDescription = undefined;
+    try testing.expectEqual(@as(usize, 1), describe(&descs));
+    try testing.expectEqualStrings("DualSense Wireless Controller", descs[0].nameSlice());
+}
+
+test "sdl2: hotplug by diffing, lowest free slot, joysticks that are not controllers skipped" {
+    Fake.install();
+    defer deinit();
+
+    const a = Fake.plug("Pad A");
+    const stick = Fake.plug("Flight Stick");
+    stick.is_gc = false;
+    const b = Fake.plug("Pad B");
+    try testing.expectEqual(@as(usize, 2), drain());
+    try testing.expect(slotForInstance(a.id).? == 0 and slotForInstance(b.id).? == 1);
+
+    a.present = false; // unplug A: slot 0 frees
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(@as(u32, 0), evs[0].slot);
+    try testing.expectEqual(@as(i32, 1), Fake.open_count); // A's handle closed
+
+    const c = Fake.plug("Pad C"); // takes the freed slot 0
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(@as(u32, 0), evs[0].slot);
+    try testing.expectEqualStrings("Pad C", evs[0].nameSlice());
+    try testing.expectEqual(@as(usize, 0), slotForInstance(c.id).?);
+}
+
+test "sdl2: a connect that did not fit survives a quick unplug, in order" {
+    Fake.install();
+    defer deinit();
+
+    var evs: [4]GamepadEvent = undefined;
+    const a = Fake.plug("Pad A");
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    a.present = false;
+    try testing.expectEqual(@as(usize, 2), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+    try testing.expect(!isAvailable(0));
+}
+
+test "sdl2: buttons, press edges, axes and synthesized triggers" {
+    Fake.install();
+    defer deinit();
+
+    const a = Fake.plug("Pad A");
+    a.buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    a.axes[@intCast(SDL_CONTROLLER_AXIS_LEFTY)] = -32768; // stick up
+    a.axes[@intCast(SDL_CONTROLLER_AXIS_TRIGGERRIGHT)] = 32767;
+    _ = drain();
+    update();
+    try testing.expect(isAvailable(0));
+    try testing.expect(isButtonDown(0, btn(.right_face_down)));
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+    try testing.expect(isButtonDown(0, btn(.right_trigger_2)));
+    try testing.expectEqual(@as(f32, -1), axisValue(0, ax(.left_y)));
+    try testing.expectEqual(@as(f32, 1), axisValue(0, ax(.right_trigger)));
+
+    update();
+    try testing.expect(!isButtonPressed(0, btn(.right_face_down))); // still held
+
+    a.buttons = @splat(0);
+    a.axes = @splat(0);
+    update();
+    try testing.expect(!isButtonDown(0, btn(.right_face_down)));
+    try testing.expect(!isButtonDown(0, btn(.right_trigger_2)));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, ax(.left_y)));
+
+    try testing.expect(!isAvailable(MAX_PADS));
+    try testing.expect(!isButtonDown(0, MAX_CANONICAL_BUTTON + 1));
+    try testing.expectEqual(@as(f32, 0), axisValue(0, AXIS_COUNT));
+}
+
+test "sdl2: a pad found by update() reads idle until its connect is delivered" {
+    Fake.install();
+    defer deinit();
+
+    _ = drain();
+    const a = Fake.plug("Pad A");
+    a.buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    update(); // opened here, before pollEvents delivered it
+    try testing.expect(!isAvailable(0));
+    try testing.expect(!isButtonPressed(0, btn(.right_face_down)));
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+    try testing.expect(isButtonPressed(0, btn(.right_face_down)));
+}
+
+test "sdl2: event-free; flushes SDL's queue only when no video subsystem owns it" {
+    Fake.install();
+    defer deinit();
+
+    update();
+    try testing.expectEqual(@as(u32, 1), Fake.flushes);
+    Fake.video = true; // the SDL render backend drains its own queue
+    update();
+    try testing.expectEqual(@as(u32, 1), Fake.flushes);
+}
+
+test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
+    Fake.install();
+    try testing.expectEqual(@as(u8, if (hidapi) '1' else '0'), Fake.hint[0]);
+    _ = Fake.plug("Pad A");
+    _ = Fake.plug("Pad B");
+    _ = drain();
+    try testing.expectEqual(@as(i32, 2), Fake.open_count);
+    deinit();
+    try testing.expectEqual(@as(i32, 0), Fake.open_count);
+}
+
+test "sdl2: RawInput is turned off on Windows only without SDL video" {
+    try testing.expect(rawinputOff(.windows, false));
+    try testing.expect(!rawinputOff(.windows, true));
+    try testing.expect(!rawinputOff(.linux, false));
+    try testing.expect(!rawinputOff(.macos, false));
+}
+
+test "sdl2: a failed SDL init reads idle" {
+    Fake.installWith(-1);
+    defer deinit();
+    _ = Fake.plug("Pad A");
+    try testing.expectEqual(@as(usize, 0), drain());
+    try testing.expect(!isAvailable(0));
+}
