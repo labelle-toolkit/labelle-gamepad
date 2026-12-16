@@ -462,6 +462,14 @@ pub fn pollEvents(out: []GamepadEvent) usize {
             const slot: u32 = @bitCast(p.device_id);
             const connecting = !p.reported;
             if (connecting) {
+                // A new lifetime: drop the frame history of the last one.
+                // The same id can drop and regain its sources between two
+                // update() calls, and a button held then must still read as
+                // a press on the new connection's first frame.
+                p.was_live = false;
+                p.prev_buttons = @splat(false);
+                p.cur_buttons = @splat(false);
+                p.axes = @splat(0);
                 var ev = GamepadEvent.connected(slot, p.nameSlice());
                 ev.guid = p.guid;
                 ev.source_class = p.source_class;
@@ -740,6 +748,41 @@ test "android: input reads idle until the connect is delivered, then a held butt
     // Out-of-range queries read idle.
     try testing.expect(!isButtonDown(3, MAX_BUTTONS));
     try testing.expectEqual(@as(f32, 0), axisValue(3, AXIS_COUNT));
+}
+
+test "android: a pad that drops and regains its sources between two updates starts from idle" {
+    fresh();
+    defer deinit();
+
+    _ = deviceAdded(12, PAD_SOURCES, "Pad", "d12");
+    _ = drain();
+    state.applyKey(12, AKEYCODE_BUTTON_A, true);
+    var axes: [state.FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[state.FA_X] = 1;
+    state.applyMotion(12, axes);
+    update();
+    try testing.expect(isButtonPressed(12, btn(.right_face_down)));
+
+    // Same id: sources lost and regained with no update() between. The
+    // caller drains until empty: the disconnect, then the new connect.
+    deviceRemoved(12);
+    try testing.expect(deviceAdded(12, PAD_SOURCES, "Pad", "d12"));
+    var evs: [1]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+
+    // None of the old connection's state shows, and A held on the new
+    // connection is a press on its first frame.
+    try testing.expect(!isButtonDown(12, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(12, ax(.left_x)));
+    state.applyKey(12, AKEYCODE_BUTTON_A, true);
+    update();
+    try testing.expect(isButtonDown(12, btn(.right_face_down)));
+    try testing.expect(isButtonPressed(12, btn(.right_face_down)));
+    try testing.expectEqual(@as(f32, 0), axisValue(12, ax(.left_x)));
 }
 
 test "android: a disconnected pad reads idle and its state is dropped" {
