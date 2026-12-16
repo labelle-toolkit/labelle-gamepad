@@ -13,13 +13,13 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 |--------|--------|--------|
 | Linux (desktop) | evdev + libudev (`dlopen`), no SDL2 | this repo, see [docs/gamepad-linux.md](docs/gamepad-linux.md) |
 | Windows | XInput (`xinput1_4.dll`, loaded at runtime): Xbox-class pads, up to 4 | this repo, see [Windows](#windows) |
+| macOS (11+) | GameController.framework (loaded at runtime): Xbox, PlayStation, Switch Pro and MFi pads, up to 8 | this repo, see [Apple](#apple-macos-ios-tvos) |
+| iOS, tvOS | same GameController source, plus the Siri Remote as `.dpad_remote` | this repo, compile-checked in CI |
 | Android | InputManager (JNI) for hotplug, `AInputEvent`s through `core.android` for state | this repo, see [Android](#android) |
+| Windows, Linux, macOS (opt-in) | SDL2 GameController (loaded at runtime): PlayStation, Switch and anything SDL maps, up to 8 | this repo, see [SDL2](#sdl2-opt-in) |
 | everything else | null source (no controllers) | native sources below |
 
-> Native sources land one at a time:
-> Apple GameController ([#5](https://github.com/labelle-toolkit/labelle-gamepad/issues/5)),
-> SDL2 ([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6))
-> and web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
+> Native sources land one at a time: next is web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
 > Until a target's source ships, that target uses the null source: the game
 > builds and runs and sees no controller.
 
@@ -45,8 +45,8 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the Android source on Android, XInput on Windows, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.android` the Android one and `.xinput` the Windows one; each is a compile error on other targets. |
-| `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Only the SDL2 source (#6) reads it. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the Android source on Android, XInput on Windows, GameController on macOS, iOS and tvOS, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.android` the Android one, `.xinput` the Windows one and `.apple_gc` the Apple one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
+| `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Off by default: on connect, its device init can block for seconds. Only the SDL2 source reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
 The assembler validates `.params` against `.params_schema` in
@@ -149,8 +149,61 @@ Bluetooth or the wireless adapter) in XInput's four slots, 0 to 3. XInput
 has no hotplug events, so the source polls: connected slots every frame,
 empty slots once a second. It gives no device name, so every pad reports
 as "XInput controller", type `.xbox`, with no `guid`. The Guide button is
-not readable. PlayStation and Switch pads need the SDL2 source
-([#6](https://github.com/labelle-toolkit/labelle-gamepad/issues/6)).
+not readable. PlayStation and Switch pads need the [SDL2 source](#sdl2-opt-in).
+
+## SDL2 (opt-in)
+
+`.params = .{ .source = .sdl2 }` reads controllers through SDL2's
+GameController API, on Windows, desktop Linux and macOS. It is how a
+Windows game sees PlayStation and Switch pads.
+
+- **No build dependency.** SDL2 (2.0.6 or newer) is loaded at runtime; the
+  game ships it: `SDL2.dll` next to the executable (or in System32; the
+  current directory is never searched), `libSDL2-2.0.so.0` on Linux, and
+  on macOS `SDL2.framework` in the app bundle's `Contents/Frameworks` or
+  `libSDL2-2.0.0.dylib` next to the executable (then `/Library/Frameworks`
+  and Homebrew's `/opt/homebrew/lib` and `/usr/local/lib`; never the
+  current directory). Without it the source
+  logs one warning and sees no controller.
+- **Event-free.** It never calls `SDL_PollEvent`, so it can run next to the
+  SDL render backend, which owns SDL's event loop. This only holds when the
+  backend uses the same dynamically loaded SDL2; a statically linked SDL is
+  a second, separate SDL instance. It detects hotplug by diffing SDL's
+  joystick list every frame.
+- **On Windows without an SDL window**, it turns off SDL's RawInput driver,
+  which is fed by window messages nobody pumps here; SDL then reads Xbox
+  pads through XInput.
+- Names, type hints and SDL's joystick GUID come from SDL. The bottom face
+  button is `right_face_down` on every pad, whatever is printed on it.
+- `.hidapi = true` turns on SDL's HIDAPI drivers (raw-HID Switch and
+  PlayStation decoding). It is off by default because device init can
+  block for seconds on connect.
+- Opening a controller can stall one frame: on Windows, connecting a
+  DirectInput pad (a DualShock 4) took up to ~0.3 s while SDL re-enumerated
+  devices. Steady-state frames cost about 0.3 ms.
+
+## Apple (macOS, iOS, tvOS)
+
+The GameController source needs no build dependency: it loads `libobjc`
+and `GameController.framework` at runtime and talks to them through
+`objc_msgSend`, so the plugin still builds for Apple targets from any host.
+It sees every pad GameController supports: Xbox One and Series, DualShock 4,
+DualSense, Switch Pro and MFi pads, up to 8 at a time; a new pad takes the
+lowest free slot. Hotplug is found by polling `[GCController controllers]`
+each frame, with no notification observer. The name is the pad's
+`vendorName`, the type comes from its `productCategory` (macOS 11+, iOS 14+)
+or name, and there is no `guid` (GameController exposes no stable id). The
+Home button reads as `.middle` where the OS reports it (macOS 11+, iOS 14+).
+On tvOS the Siri Remote reports `source_class = .dpad_remote`: its touch
+surface reads as the d-pad and the left stick, the click as
+`right_face_down`, play/pause as `right_face_left` and Menu as
+`middle_right`.
+
+GameController discovers pads and delivers their input through the app's
+main run loop, which every windowed game runs. A game gets pad input only
+while it is in the foreground; in the background its pads read at rest.
+(The macOS probe turns on `shouldMonitorBackgroundEvents` so it can run from
+a terminal; the source does not.)
 
 ## Android
 
@@ -194,11 +247,15 @@ zig build test --summary all            # unit + API tests on the host
 zig build check -Dtarget=x86_64-windows # compile the tests and probe for another target
 zig build check -Dtarget=aarch64-linux-android -Dandroid_ndk=$ANDROID_NDK_HOME # also the JNI glue
 sudo tools/run_detection_check.sh       # Linux: evdev at runtime with uinput pads
-zig build probe && zig-out/bin/evdev-probe # Windows: watch XInput pads for 16 s
+zig build probe && zig-out/bin/evdev-probe # Windows, macOS: watch XInput / GameController pads for 16 s
 python tools/xinput_feeder.py           # Windows: virtual pads for the probe (ViGEmBus + vgamepad)
+zig build probe -Dprobe-source=sdl2     # the probe on the SDL2 source (put SDL2.dll in zig-out/bin)
+python tools/xinput_feeder.py --ds4     # pad B as a DualShock 4, for the SDL2 source
 ```
 
 CI runs the tests on Linux, macOS and Windows, the compile check for Linux
-(glibc, musl, Android, with the JNI glue against the runner's NDK), Windows
-and macOS targets, and the uinput runtime check on Linux. Nothing runs the
-Android source on a device or an emulator yet.
+(glibc, musl, Android, with the JNI glue against the runner's NDK), Windows,
+macOS, iOS and tvOS targets, and the uinput runtime check on Linux. iOS and
+tvOS cannot be linked without an Apple SDK, so their check compiles the tests
+to objects; Android's does too, since only a game links the NDK. Nothing runs
+the Android source on a device or an emulator yet.

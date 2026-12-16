@@ -41,6 +41,10 @@ jobs:
           - x86_64-windows-gnu
           - aarch64-macos
           - x86_64-macos
+          # iOS and tvOS cannot be linked without an Apple SDK: `check`
+          # compiles the tests to objects there (full analysis, no link).
+          - aarch64-ios
+          - aarch64-tvos
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
