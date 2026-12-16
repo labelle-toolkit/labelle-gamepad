@@ -44,7 +44,9 @@
 //! never update; SDL then reads them through XInput. The source also sets
 //! `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` to "0", so HIDAPI Nintendo pads
 //! keep positional face buttons. Hints are only set
-//! when the source is the first to start SDL's joystick subsystem.
+//! when the source is the first to start SDL's joystick subsystem. If the
+//! host started it in label mode (SDL's default), Nintendo pads are read
+//! with A/B and X/Y swapped back to positions (#27).
 //!
 //! Opening a controller can take SDL a while: on Windows, connecting a
 //! DirectInput pad (a DualShock 4, say) re-enumerates devices, which was
@@ -147,7 +149,16 @@ pub const Api = struct {
     SDL_GameControllerName: *const fn (*Controller) callconv(.c) ?[*:0]const u8,
     SDL_GameControllerGetButton: *const fn (*Controller, c_int) callconv(.c) u8,
     SDL_GameControllerGetAxis: *const fn (*Controller, c_int) callconv(.c) i16,
+    SDL_GetHint: *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8,
+    /// SDL 2.0.12+. Optional: an older SDL has no controller types and no
+    /// label mode, so nothing needs swapping.
+    SDL_GameControllerGetType: ?*const fn (*Controller) callconv(.c) c_int = null,
 };
+
+pub const SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: c_int = 5;
+pub const SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: c_int = 11;
+pub const SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: c_int = 12;
+pub const SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: c_int = 13;
 
 // ── Mapping ────────────────────────────────────────────────────────────
 
@@ -248,7 +259,11 @@ fn resolve(lib: anytype, comptime lookup: anytype) ?Api {
     var out: Api = undefined;
     const info = @typeInfo(Api).@"struct";
     inline for (info.field_names, info.field_types) |field_name, FieldType| {
-        @field(out, field_name) = lookup(lib, FieldType, field_name) orelse return null;
+        switch (@typeInfo(FieldType)) {
+            // An optional symbol may be missing from an older SDL.
+            .optional => |o| @field(out, field_name) = lookup(lib, o.child, field_name),
+            else => @field(out, field_name) = lookup(lib, FieldType, field_name) orelse return null,
+        }
     }
     return out;
 }
@@ -306,6 +321,8 @@ const Pad = struct {
     name_buf: [types.NAME_CAPACITY]u8 = undefined,
     name_len: usize = 0,
     guid: ?[16]u8 = null,
+    /// Read A/B and X/Y swapped: SDL reports this pad by label (#27).
+    swap_face: bool = false,
     prev_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     cur_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     axes: [AXIS_COUNT]f32 = @splat(0),
@@ -389,6 +406,51 @@ fn rawinputOff(target_os: std.Target.Os.Tag, video_running: bool) bool {
     return target_os == .windows and !video_running;
 }
 
+/// SDL reports this controller's face buttons by their printed labels
+/// (#27). That happens for Nintendo pads when
+/// `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` is on, which is SDL's default: it
+/// stays on when a host app started the joystick subsystem before us
+/// without setting it. Both of SDL's paths follow the hint: the Switch
+/// HIDAPI driver reads it live, and the controller database picks its
+/// label or positional mapping when SDL starts. The hint is read, never
+/// changed: it is process-wide and the host's.
+fn reportsByLabel(sdl: Api, c: *Controller) bool {
+    const get_type = sdl.SDL_GameControllerGetType orelse return false;
+    return isNintendoType(get_type(c)) and labelHintOn(sdl.SDL_GetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"));
+}
+
+/// `SDL_GetStringBoolean(hint, SDL_TRUE)`: unset means on; "0" or "false"
+/// (any case) mean off; anything else means on.
+fn labelHintOn(hint: ?[*:0]const u8) bool {
+    const v = std.mem.span(hint orelse return true);
+    return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
+}
+
+fn isNintendoType(t: c_int) bool {
+    return switch (t) {
+        SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO,
+        SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT,
+        SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT,
+        SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR,
+        => true,
+        else => false,
+    };
+}
+
+/// The SDL button a labelled Nintendo pad reports for the position `sdl`
+/// names: its A is on the right, B at the bottom, X on top, Y on the left.
+/// The inverse of `RemapButton` in SDL's `SDL_hidapi_switch.c` (it is its
+/// own inverse).
+fn positionalFace(sdl: c_int) c_int {
+    return switch (sdl) {
+        SDL_CONTROLLER_BUTTON_A => SDL_CONTROLLER_BUTTON_B,
+        SDL_CONTROLLER_BUTTON_B => SDL_CONTROLLER_BUTTON_A,
+        SDL_CONTROLLER_BUTTON_X => SDL_CONTROLLER_BUTTON_Y,
+        SDL_CONTROLLER_BUTTON_Y => SDL_CONTROLLER_BUTTON_X,
+        else => sdl,
+    };
+}
+
 fn slotForInstance(id: i32) ?usize {
     for (pads, 0..) |p, i| {
         if (p.controller != null and p.instance_id == id) return i;
@@ -448,6 +510,7 @@ fn refresh() void {
         @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
         const g = sdl.SDL_JoystickGetDeviceGUID(i).data;
         p.guid = if (std.mem.allEqual(u8, &g, 0)) null else g;
+        p.swap_face = reportsByLabel(sdl, c);
         p.toggled();
     }
 }
@@ -526,7 +589,8 @@ pub fn update() void {
         const sdl = sdl_api.?;
         const c = p.controller.?;
         for (button_map) |m| {
-            if (sdl.SDL_GameControllerGetButton(c, m.sdl) != 0) p.cur_buttons[mapping.buttonCode(m.button)] = true;
+            const code = if (p.swap_face) positionalFace(m.sdl) else m.sdl;
+            if (sdl.SDL_GameControllerGetButton(c, code) != 0) p.cur_buttons[mapping.buttonCode(m.button)] = true;
         }
         for (axis_map) |m| {
             p.axes[mapping.axisCode(m.axis)] = normalizeAxis(sdl.SDL_GameControllerGetAxis(c, m.sdl), isTrigger(m.axis));
@@ -580,6 +644,7 @@ const Fake = struct {
         id: i32 = 0,
         is_gc: bool = true,
         label: [:0]const u8 = "Fake Pad",
+        controller_type: c_int = 0,
         guid: [16]u8 = @splat(0),
         buttons: [15]u8 = @splat(0),
         axes: [6]i16 = @splat(0),
@@ -592,6 +657,11 @@ const Fake = struct {
     var video: bool = false;
     var hint: [2]u8 = .{ 0, 0 };
     var labels_hint: u8 = 0;
+    /// The labels hint as a host app left it (null: never set).
+    var host_labels: ?[*:0]const u8 = null;
+    /// A host app already started SDL's joystick subsystem.
+    var host_joystick: bool = false;
+    var with_get_type: bool = true;
     var no_signals_hint: u8 = 0;
     var init_rc: c_int = 0;
 
@@ -631,8 +701,20 @@ const Fake = struct {
     fn quitSub(_: u32) callconv(.c) void {}
     fn wasInit(flags: u32) callconv(.c) u32 {
         // Like SDL: video implies events.
-        const up: u32 = if (video) SDL_INIT_VIDEO | SDL_INIT_EVENTS else 0;
+        var up: u32 = if (video) SDL_INIT_VIDEO | SDL_INIT_EVENTS else 0;
+        if (host_joystick) up |= SDL_INIT_JOYSTICK;
         return flags & up;
+    }
+    fn getHint(key: [*:0]const u8) callconv(.c) ?[*:0]const u8 {
+        if (!std.mem.eql(u8, std.mem.span(key), "SDL_GAMECONTROLLER_USE_BUTTON_LABELS")) return null;
+        return switch (labels_hint) {
+            0 => host_labels,
+            '0' => "0",
+            else => "1",
+        };
+    }
+    fn getType(c: *Controller) callconv(.c) c_int {
+        return dev(c).controller_type;
     }
     fn flush(_: u32, _: u32) callconv(.c) void {
         flushes += 1;
@@ -680,17 +762,35 @@ const Fake = struct {
 
     /// `with_video`: a host app already runs SDL video when `init()` runs.
     fn installWith(rc: c_int, with_video: bool) void {
+        installSetup(.{ .rc = rc, .video = with_video });
+    }
+
+    const Setup = struct {
+        rc: c_int = 0,
+        video: bool = false,
+        /// A host app started SDL's joystick subsystem before `init()`,
+        /// leaving the labels hint at `host_labels` (null: never set).
+        host_joystick: bool = false,
+        host_labels: ?[*:0]const u8 = null,
+        /// SDL exports `SDL_GameControllerGetType` (2.0.12+).
+        get_type: bool = true,
+    };
+
+    fn installSetup(s: Setup) void {
         deinit();
         devices = @splat(.{});
         next_id = 0;
         open_count = 0;
         flushes = 0;
         gc_updates = 0;
-        video = with_video;
+        video = s.video;
         hint = .{ 0, 0 };
         labels_hint = 0;
+        host_joystick = s.host_joystick;
+        host_labels = s.host_labels;
+        with_get_type = s.get_type;
         no_signals_hint = 0;
-        init_rc = rc;
+        init_rc = s.rc;
         sdl_api = .{
             .SDL_SetHint = &setHint,
             .SDL_InitSubSystem = &initSub,
@@ -708,6 +808,8 @@ const Fake = struct {
             .SDL_GameControllerName = &gcName,
             .SDL_GameControllerGetButton = &getButton,
             .SDL_GameControllerGetAxis = &getAxis,
+            .SDL_GetHint = &getHint,
+            .SDL_GameControllerGetType = if (with_get_type) &getType else null,
         };
         init();
     }
@@ -964,6 +1066,87 @@ test "sdl2: event-free; flushes SDL's queue only when no video subsystem owns it
     Fake.video = true; // the SDL render backend drains its own queue
     update();
     try testing.expectEqual(@as(u32, 1), Fake.flushes);
+}
+
+/// The canonical button that reads down while only SDL button `sdl` is
+/// pressed on slot 0's pad, or null if none does.
+fn faceFor(pad: *Fake.Device, sdl: c_int) ?Button {
+    pad.buttons = @splat(0);
+    pad.buttons[@intCast(sdl)] = 1;
+    update();
+    defer pad.buttons = @splat(0);
+    var found: ?Button = null;
+    for ([_]Button{ .right_face_up, .right_face_right, .right_face_down, .right_face_left }) |b| {
+        if (isButtonDown(0, btn(b))) {
+            if (found != null) return null;
+            found = b;
+        }
+    }
+    return found;
+}
+
+test "sdl2: the labels hint reads like SDL_GetStringBoolean, defaulting to on (#27)" {
+    try testing.expect(labelHintOn(null));
+    try testing.expect(labelHintOn("1"));
+    try testing.expect(labelHintOn("true"));
+    try testing.expect(!labelHintOn("0"));
+    try testing.expect(!labelHintOn("false"));
+    try testing.expect(!labelHintOn("FALSE"));
+}
+
+test "sdl2: a host that started SDL in label mode gets positional Nintendo face buttons (#27)" {
+    Fake.installSetup(.{ .host_joystick = true });
+    defer deinit();
+    // The host's process-wide hint is left alone.
+    try testing.expectEqual(@as(u8, 0), Fake.labels_hint);
+
+    const pro = Fake.plug("Nintendo Switch Pro Controller");
+    pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    try testing.expectEqual(@as(usize, 1), drain());
+    // By label: SDL's A is Nintendo's A, on the right; B at the bottom.
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_B).?);
+    try testing.expectEqual(Button.right_face_right, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
+    try testing.expectEqual(Button.right_face_up, faceFor(pro, SDL_CONTROLLER_BUTTON_X).?);
+    try testing.expectEqual(Button.right_face_left, faceFor(pro, SDL_CONTROLLER_BUTTON_Y).?);
+    // Other buttons are not touched.
+    pro.buttons[@intCast(SDL_CONTROLLER_BUTTON_START)] = 1;
+    update();
+    try testing.expect(isButtonDown(0, btn(.middle_right)));
+}
+
+test "sdl2: label-mode swapping is limited to Nintendo pads, and off when the host turned labels off (#27)" {
+    // An Xbox pad under the host's label mode keeps SDL's positions.
+    Fake.installSetup(.{ .host_joystick = true });
+    const xbox = Fake.plug("Xbox Controller");
+    xbox.controller_type = 1; // SDL_CONTROLLER_TYPE_XBOX360
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(xbox, SDL_CONTROLLER_BUTTON_A).?);
+    deinit();
+
+    // The host set the hint to "0": SDL already reports positions.
+    Fake.installSetup(.{ .host_joystick = true, .host_labels = "0" });
+    var pro = Fake.plug("Nintendo Switch Pro Controller");
+    pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
+    deinit();
+
+    // We started SDL and set the hint to "0" ourselves.
+    Fake.install();
+    try testing.expectEqual(@as(u8, '0'), Fake.labels_hint);
+    pro = Fake.plug("Joy-Con (L/R)");
+    pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
+    deinit();
+
+    // An SDL older than 2.0.12 has no controller types and no label mode.
+    Fake.installSetup(.{ .host_joystick = true, .get_type = false });
+    defer deinit();
+    pro = Fake.plug("Nintendo Switch Pro Controller");
+    pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
 }
 
 test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
