@@ -56,6 +56,30 @@ const cf = struct {
     }
 };
 
+/// `+[GCController setShouldMonitorBackgroundEvents:YES]` (macOS 11.3+).
+/// GameController sends input only to the foreground app, and this CLI
+/// probe has no window, so without it a pad would connect while its buttons
+/// and axes stay at rest. Probe only: a game gets input while it is in the
+/// foreground, which is what players expect. Call after `Systems.setup`,
+/// which loads GameController.framework.
+fn monitorBackgroundEvents() void {
+    var lib = std.DynLib.open("/usr/lib/libobjc.A.dylib") catch return;
+    const get_class = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*anyopaque, "objc_getClass") orelse return;
+    const register = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*anyopaque, "sel_registerName") orelse return;
+    const msg_send = lib.lookup(*const fn () callconv(.c) void, "objc_msgSend") orelse return;
+    const cls = get_class("GCController") orelse return;
+    const setter = register("setShouldMonitorBackgroundEvents:");
+    // `(id, SEL, SEL) -> BOOL` and `(id, SEL, BOOL) -> void`.
+    const responds: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) u8 = @ptrCast(msg_send);
+    const set_bool: *const fn (?*anyopaque, ?*anyopaque, u8) callconv(.c) void = @ptrCast(msg_send);
+    if (responds(cls, register("respondsToSelector:"), setter) == 0) {
+        std.debug.print("NOTE background monitoring unavailable (macOS < 11.3): keep the probe focused\n", .{});
+        return;
+    }
+    set_bool(cls, setter, 1);
+    std.debug.print("NOTE GameController background events on\n", .{});
+}
+
 /// Plain sleep with no `Io`: nanosleep on Linux, `Sleep` on Windows, and on
 /// macOS the main run loop for the same time. No-op on other hosts, where
 /// the probe has nothing to watch anyway.
@@ -127,6 +151,7 @@ pub fn main() void {
     if (comptime builtin.target.os.tag == .macos) cf.load();
     var game = ProbeGame{};
     gamepad.Systems.setup(&game);
+    if (comptime builtin.target.os.tag == .macos) monitorBackgroundEvents();
     defer gamepad.Systems.deinit();
 
     var last_axes: [MAX_SLOTS][gamepad.mapping.AXIS_COUNT]f32 = @splat(@splat(0));

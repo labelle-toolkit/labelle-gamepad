@@ -170,8 +170,10 @@ surface reads as the d-pad and the left stick, the click as
 `middle_right`.
 
 GameController discovers pads and delivers their input through the app's
-main run loop, which every windowed game runs, and only while the app is in
-the foreground.
+main run loop, which every windowed game runs. A game gets pad input only
+while it is in the foreground; in the background its pads read at rest.
+(The macOS probe turns on `shouldMonitorBackgroundEvents` so it can run from
+a terminal; the source does not.)
 
 ## Develop
 
