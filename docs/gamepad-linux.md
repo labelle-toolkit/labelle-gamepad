@@ -15,7 +15,9 @@ from labelle-assembler). The source:
   `gamepad.isButtonDown`, `isButtonPressed` and `axisValue` return.
 
 No SDL2 is involved. Only evdev `event*` nodes are used; the legacy joydev
-`js*` nodes are ignored. Each frame the plugin polls the udev monitor socket
+`js*` nodes are ignored. When one pad exposes several joystick-class nodes,
+they are merged by physical device (their shared HID or USB parent), so two
+identical pads still get two slots. Each frame the plugin polls the udev monitor socket
 with a zero timeout (it never blocks) and then reads the state of each open
 pad. Everything runs on the game thread.
 
@@ -30,6 +32,11 @@ libudev is **not** a build-time dependency. The source loads it at
 **runtime** with `dlopen` (`libudev.so.1`), so a game's build does not link
 `-ludev` and you do not need `libudev-dev`. On Linux the plugin's module links
 libc, so `std.DynLib` uses the system `dlopen`.
+
+A **static musl** build (for example `-Dtarget=x86_64-linux-musl`) has no
+system `dlopen`: Zig's fallback loader cannot load libudev. The source then
+logs a warning and reports no controllers. Build Linux games against glibc
+(the default `x86_64-linux-gnu`) or dynamic musl to get gamepads.
 
 ## Runtime requirement
 

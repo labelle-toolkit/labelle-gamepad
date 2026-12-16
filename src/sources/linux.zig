@@ -32,8 +32,10 @@
 //!   read state from); `js*` nodes are dropped outright. Within the `event*`
 //!   nodes a single physical pad can still expose several joystick-class nodes
 //!   (e.g. a motion-control endpoint alongside the buttons endpoint), so we
-//!   also de-dup by the device identity GUID: the first usable `event*` node of
-//!   a given GUID wins and later ones for the same GUID are dropped.
+//!   also de-dup by the PHYSICAL device: the syspath of the node's HID (else
+//!   USB) ancestor. The first usable `event*` node of a physical device wins
+//!   and its siblings are dropped. The model GUID is NOT a device identity:
+//!   two identical pads share it, and both must get a slot.
 //! * **Gamepad filtering.** Only nodes whose udev properties mark them as a
 //!   joystick/gamepad (`ID_INPUT_JOYSTICK=1`) are surfaced. Keyboards, mice,
 //!   touchpads, power-button "devices", etc. are ignored. `source_class` is
@@ -163,6 +165,8 @@ const Udev = struct {
     udev_device_get_property_value: *const fn (*c.udev_device, [*:0]const u8) callconv(.c) ?[*:0]const u8,
     udev_device_get_action: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
     udev_device_get_sysname: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
+    udev_device_get_syspath: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
+    udev_device_get_parent_with_subsystem_devtype: *const fn (*c.udev_device, [*:0]const u8, ?[*:0]const u8) callconv(.c) ?*c.udev_device,
     udev_device_unref: *const fn (*c.udev_device) callconv(.c) ?*c.udev_device,
 
     udev_monitor_new_from_netlink: *const fn (*c.udev, [*:0]const u8) callconv(.c) ?*c.udev_monitor,
@@ -175,6 +179,10 @@ const Udev = struct {
     /// dlopen libudev and resolve every symbol. Returns null when the library
     /// is absent or any symbol is missing (older/stripped builds).
     fn load() ?Udev {
+        // Without a system dlopen, std.DynLib is Zig's minimal ELF loader,
+        // which does not process relocations: libudev would "load" and then
+        // crash (or silently find nothing). Refuse instead.
+        if (comptime !has_system_dlopen) return null;
         // libudev.so.1 is the stable runtime SONAME; the unversioned
         // libudev.so only ships with -dev packages.
         var handle = std.DynLib.open("libudev.so.1") catch
@@ -392,6 +400,8 @@ const Tracked = struct {
     sysname_len: u8 = 0,
     slot: u32 = 0,
     guid: [16]u8 = @splat(0),
+    /// Physical-device identity (`physicalKey`); 0 = unknown.
+    device_key: u64 = 0,
     name: [gamepad.NAME_CAPACITY:0]u8 = @splat(0),
     name_len: u8 = 0,
     unavailable_reason: gamepad.UnavailableReason = .none,
@@ -457,7 +467,12 @@ const LinuxSource = struct {
         initialized = true;
 
         const u = Udev.load() orelse {
-            std.log.scoped(.gamepad).warn("libudev not available; Linux gamepad hotplug disabled", .{});
+            if (comptime !has_system_dlopen) {
+                std.log.scoped(.gamepad).warn("this build cannot dlopen libudev (no libc, or static musl); " ++
+                    "Linux gamepads disabled. Build against glibc or dynamic musl.", .{});
+            } else {
+                std.log.scoped(.gamepad).warn("libudev not available; Linux gamepad hotplug disabled", .{});
+            }
             return;
         };
         udev_api = u;
@@ -694,6 +709,10 @@ const LinuxSource = struct {
         if (monitor_fd < 0) return;
 
         while (true) {
+            // Edge-ack (types.GamepadEvent): never consume a udev event we
+            // cannot queue. With the ring full, leave the rest in the
+            // monitor socket until `pollEvents` has delivered the backlog.
+            if (ring_count >= RING_CAPACITY) return;
             var pfd = [_]std.posix.pollfd{.{
                 .fd = monitor_fd,
                 .events = std.posix.POLL.IN,
@@ -787,9 +806,11 @@ const LinuxSource = struct {
 
         const guid = makeGuid(id, devPhys(u, dev));
 
-        // De-dup by device identity: if another `event*` node of the same
+        // De-dup by physical device: if another `event*` node of the same
         // physical pad is already tracked, keep the first and drop this one.
-        if (findByGuid(guid) != null) {
+        // Two identical pads share `guid` but not `device_key`.
+        const device_key = physicalKey(u, dev);
+        if (findByDeviceKey(device_key) != null) {
             if (keep_fd >= 0) _ = std.os.linux.close(keep_fd);
             return;
         }
@@ -809,6 +830,7 @@ const LinuxSource = struct {
         t.slot = @intCast(slot_idx);
         t.unavailable_reason = reason;
         t.guid = guid;
+        t.device_key = device_key;
         t.fd = keep_fd;
 
         const n = @min(dev_name.len, gamepad.NAME_CAPACITY);
@@ -909,18 +931,30 @@ const LinuxSource = struct {
         return null;
     }
 
-    /// Find a tracked slot whose device-identity GUID matches. Used to drop
-    /// the second/third `event*` node a single physical pad can expose so we
-    /// keep exactly one slot per device. An all-zero GUID is treated as
-    /// "no identity" and never matches (so distinct unidentifiable pads with
-    /// no devnode and no udev ids aren't collapsed into one).
-    fn findByGuid(guid: [16]u8) ?usize {
-        const zero: [16]u8 = @splat(0);
-        if (std.mem.eql(u8, &guid, &zero)) return null;
+    /// Find a tracked slot on the same physical device (`physicalKey`).
+    /// Used to drop the second/third `event*` node a single physical pad can
+    /// expose so we keep exactly one slot per device. Key 0 means "no
+    /// physical identity" and never matches, so pads we cannot place (e.g.
+    /// uinput virtual pads) each keep their own slot.
+    fn findByDeviceKey(key: u64) ?usize {
+        if (key == 0) return null;
         for (&tracked, 0..) |*t, i| {
-            if (t.in_use and std.mem.eql(u8, &t.guid, &guid)) return i;
+            if (t.in_use and t.device_key == key) return i;
         }
         return null;
+    }
+
+    /// Hash of the syspath of the node's nearest HID ancestor, else its USB
+    /// ancestor: every input node of one physical pad shares it, two pads
+    /// never do. 0 when the node has neither (virtual devices).
+    fn physicalKey(u: *const Udev, dev: *c.udev_device) u64 {
+        const subsystems = [_][*:0]const u8{ "hid", "usb" };
+        for (subsystems) |sub| {
+            const parent = u.udev_device_get_parent_with_subsystem_devtype(dev, sub, null) orelse continue;
+            const path = u.udev_device_get_syspath(parent) orelse continue;
+            return deviceKeyFromSyspath(std.mem.span(path));
+        }
+        return 0;
     }
 
     fn allocSlot() ?usize {
@@ -955,6 +989,24 @@ const LinuxSource = struct {
 };
 
 // ── GUID + type-hint derivation (pure, host-testable) ──────────────────
+
+/// Non-zero key for a physical device's syspath (0 is "unknown").
+fn deviceKeyFromSyspath(path: []const u8) u64 {
+    if (path.len == 0) return 0;
+    const h = std.hash.Fnv1a_64.hash(path);
+    return if (h == 0) 1 else h;
+}
+
+/// Whether `std.DynLib` is the system `dlopen` for this build. It mirrors
+/// std's own choice: without libc, or on static musl, DynLib is Zig's
+/// minimal ELF loader, which cannot load libudev (no relocations).
+fn systemDlopen(link_libc: bool, abi: std.Target.Abi, link_mode: std.builtin.LinkMode) bool {
+    if (!link_libc) return false;
+    if (abi.isMusl() and link_mode == .static) return false;
+    return true;
+}
+
+const has_system_dlopen = systemDlopen(builtin.link_libc, builtin.abi, builtin.link_mode);
 
 /// Build the 16-byte SDL-compatible GUID layout from an `input_id`.
 /// Layout (little-endian u16s): bustype, 0, vendor, 0, product, 0, version, 0.
@@ -1072,18 +1124,36 @@ test "bitmapHas reads evdev key bitmaps bit-correctly" {
     try std.testing.expect(!bitmapHas(bits[0..1], 0x130)); // out-of-range slice
 }
 
-test "findByGuid dedupes multiple event nodes of one physical pad" {
+test "findByDeviceKey dedupes event nodes of one physical pad, not two identical pads" {
     for (&LinuxSource.tracked) |*t| t.* = .{};
     defer {
         for (&LinuxSource.tracked) |*t| t.* = .{};
     }
 
+    // Two identical Xbox pads: same model GUID, different USB ports.
     const guid = makeGuid(.{ .bustype = 3, .vendor = 0x045e, .product = 0x028e, .version = 0x0110 }, "");
-    LinuxSource.tracked[0] = .{ .in_use = true, .slot = 0, .guid = guid };
+    const port1 = deviceKeyFromSyspath("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0");
+    const port2 = deviceKeyFromSyspath("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0");
+    LinuxSource.tracked[0] = .{ .in_use = true, .slot = 0, .guid = guid, .device_key = port1 };
 
-    // A second event* node with the same identity must collide on GUID...
-    try std.testing.expect(LinuxSource.findByGuid(guid) != null);
-    // ...but an all-zero GUID is treated as "no identity" and never matches,
-    // so unidentifiable pads aren't collapsed into one slot.
-    try std.testing.expectEqual(@as(?usize, null), LinuxSource.findByGuid(@splat(0)));
+    // A sibling node of the first pad collides...
+    try std.testing.expect(LinuxSource.findByDeviceKey(port1) != null);
+    // ...the second pad, same model, does not.
+    try std.testing.expectEqual(@as(?usize, null), LinuxSource.findByDeviceKey(port2));
+    // Key 0 ("no physical identity") never matches.
+    try std.testing.expectEqual(@as(?usize, null), LinuxSource.findByDeviceKey(0));
+    try std.testing.expectEqual(@as(u64, 0), deviceKeyFromSyspath(""));
+}
+
+test "libudev is only dlopen'd where std.DynLib is the system dlopen" {
+    try std.testing.expect(systemDlopen(true, .gnu, .dynamic));
+    try std.testing.expect(systemDlopen(true, .musl, .dynamic));
+    try std.testing.expect(!systemDlopen(true, .musl, .static));
+    try std.testing.expect(!systemDlopen(false, .gnu, .dynamic));
+    try std.testing.expect(!systemDlopen(false, .musl, .static));
+    // The decision must agree with std's own DynLib choice for this build.
+    if (comptime is_linux) {
+        const elf_loader = comptime std.mem.endsWith(u8, @typeName(@FieldType(std.DynLib, "inner")), "ElfDynLib");
+        comptime std.debug.assert(elf_loader == !has_system_dlopen);
+    }
 }

@@ -1,10 +1,8 @@
 //! Black-box tests through the public `gamepad` module, the way a game
-//! imports it. Built with the default params (src/default_params.zig), so
-//! the active source is `.auto`: evdev on a Linux host, the null source
-//! elsewhere. CI hosts have no pads, so every query reads idle.
+//! imports it. Built with tests/test_params.zig: the defaults, except
+//! `.source = .none`, so no test depends on the host's controllers.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const testing = std.testing;
 const gamepad = @import("gamepad");
 const fake = @import("fake_game.zig");
@@ -14,15 +12,14 @@ test {
     _ = @import("driver_test.zig");
 }
 
-test "default params: auto source, 8 players, no hidapi" {
-    const expected = if (builtin.os.tag == .linux) "evdev" else "none";
-    try testing.expectEqualStrings(expected, gamepad.source_name);
+test "params reach the module: null source, 8 players, no hidapi" {
+    try testing.expectEqualStrings("none", gamepad.source_name);
     try testing.expectEqual(@as(usize, 8), gamepad.max_players);
     try testing.expectEqual(@as(usize, 8), gamepad.PlayersManager.capacity_players);
     try testing.expect(!gamepad.hidapi);
 }
 
-test "API reads idle with no pads attached" {
+test "API on the null source reads idle" {
     try testing.expect(!gamepad.isAvailable(0));
     try testing.expect(!gamepad.isButtonDown(0, .right_face_down));
     try testing.expect(!gamepad.isButtonPressed(0, .middle_right));
@@ -31,7 +28,7 @@ test "API reads idle with no pads attached" {
     try testing.expectEqual(@as(usize, 0), gamepad.describe(&descs));
 }
 
-test "Systems run a whole game lifecycle against the active source" {
+test "Systems run a whole game lifecycle against the null source" {
     var g = fake.FakeGame{};
     gamepad.Systems.setup(&g);
     defer gamepad.Systems.deinit();
@@ -39,7 +36,7 @@ test "Systems run a whole game lifecycle against the active source" {
     gamepad.Systems.renderMeshes(&g);
     gamepad.Systems.renderMeshes(&g); // paused frame
     gamepad.Systems.frameBegin(&g, 0.016);
-    if (std.mem.eql(u8, gamepad.source_name, "none")) try testing.expectEqual(@as(usize, 0), g.len);
+    try testing.expectEqual(@as(usize, 0), g.len);
 }
 
 test "players API round-trips through the shared manager" {

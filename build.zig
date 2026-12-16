@@ -55,7 +55,23 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // Black-box tests through the public module, the way a game sees it.
+    // Black-box tests through the public module, the way a game sees it,
+    // built with `.source = .none` (tests/test_params.zig) so they never
+    // depend on the controllers attached to the host.
+    const test_params_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_params.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const gamepad_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (needs_libc) true else null,
+        .imports = &.{
+            .{ .name = "plugin_params", .module = test_params_mod },
+        },
+    });
     const api_tests = b.addTest(.{
         .name = "api",
         .root_module = b.createModule(.{
@@ -63,7 +79,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "gamepad", .module = gamepad_mod },
+                .{ .name = "gamepad", .module = gamepad_test_mod },
             },
         }),
     });
