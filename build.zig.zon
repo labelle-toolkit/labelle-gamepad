@@ -3,14 +3,25 @@
     .version = "0.2.0",
     .fingerprint = 0x9658bd9cd730ba21,
     .minimum_zig_version = "0.17.1",
-    // No dependencies: the plugin talks to the game through `anytype`
-    // (`Systems`, `emitEngineEvent`), so it imports neither labelle-core
-    // nor labelle-engine. Platform libraries are loaded at runtime.
-    .dependencies = .{},
+    // The plugin talks to the game through `anytype` (`Systems`,
+    // `emitEngineEvent`) and imports no labelle-engine. Platform libraries
+    // are loaded at runtime, except on Android.
+    .dependencies = .{
+        // Android only (lazy, fetched for Android targets): the Android
+        // source registers its input listener with `core.android`, added in
+        // v3.1.0. In a game the assembler replaces this import with the
+        // game's own core; this pin serves the standalone build.
+        .labelle_core = .{
+            .url = "https://github.com/labelle-toolkit/labelle-core/archive/refs/tags/v3.1.0.tar.gz",
+            .hash = "labelle_core-3.1.0-OauRcOTkBwBaPwX7tx47YlByUCmMHCczw6C7FSErvkpG",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "plugin.labelle",
+        "plugin.hook.zig",
         "src",
         "docs",
         "share",

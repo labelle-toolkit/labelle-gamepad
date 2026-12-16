@@ -4,22 +4,23 @@
 //! API. Exactly one source is compiled into a game, chosen at comptime from
 //! the build target and the project's `.source` param:
 //!
-//! | `.source`   | Linux (not Android) | Windows       | macOS         | iOS, tvOS     | everything else |
-//! |-------------|---------------------|---------------|---------------|---------------|-----------------|
-//! | `.auto`     | evdev               | xinput        | apple_gc      | apple_gc      | null (*)        |
-//! | `.evdev`    | evdev               | compile error | compile error | compile error | compile error   |
-//! | `.xinput`   | compile error       | xinput        | compile error | compile error | compile error   |
-//! | `.apple_gc` | compile error       | compile error | apple_gc      | apple_gc      | compile error   |
-//! | `.sdl2`     | sdl2                | sdl2          | sdl2          | compile error | compile error   |
-//! | `.none`     | null                | null          | null          | null          | null            |
+//! | `.source`   | Linux (not Android) | Android       | Windows       | macOS         | iOS, tvOS     | everything else |
+//! |-------------|---------------------|---------------|---------------|---------------|---------------|-----------------|
+//! | `.auto`     | evdev               | android       | xinput        | apple_gc      | apple_gc      | null (*)        |
+//! | `.evdev`    | evdev               | compile error | compile error | compile error | compile error | compile error   |
+//! | `.android`  | compile error       | android       | compile error | compile error | compile error | compile error   |
+//! | `.xinput`   | compile error       | compile error | xinput        | compile error | compile error | compile error   |
+//! | `.apple_gc` | compile error       | compile error | compile error | apple_gc      | apple_gc      | compile error   |
+//! | `.sdl2`     | sdl2                | compile error | sdl2          | sdl2          | compile error | compile error   |
+//! | `.none`     | null                | null          | null          | null          | null          | null            |
 //!
 //! `.sdl2` is opt-in only: SDL2 is loaded at runtime (never linked) and the
 //! game ships it. `.auto` never picks it.
 //!
 //! (*) Native sources land one ticket at a time (Epic
-//! labelle-toolkit/labelle-gamepad#1): Android (#4), web (#8). Until a
-//! target's source ships, `.auto` picks the null source. Android reports
-//! `os == .linux` but gets its own source (#4), never evdev.
+//! labelle-toolkit/labelle-gamepad#1): web (#8). Until a target's source
+//! ships, `.auto` picks the null source. Android reports `os == .linux` but
+//! gets its own source, never evdev.
 //!
 //! ## The contract
 //!
@@ -79,8 +80,10 @@ pub fn select(comptime os: std.Target.Os.Tag, comptime abi: std.Target.Abi, comp
     const desktop_linux = os == .linux and abi != .android and abi != .androideabi;
     const apple = os == .macos or os == .ios or os == .tvos;
     if (std.mem.eql(u8, request, "none")) return @import("sources/null.zig");
+    const android = os == .linux and (abi == .android or abi == .androideabi);
     if (std.mem.eql(u8, request, "auto")) {
         if (desktop_linux) return @import("sources/linux.zig").Source;
+        if (android) return @import("sources/android/android.zig");
         if (os == .windows) return @import("sources/xinput.zig");
         if (apple) return @import("sources/apple_gc.zig");
         return @import("sources/null.zig");
@@ -92,6 +95,10 @@ pub fn select(comptime os: std.Target.Os.Tag, comptime abi: std.Target.Abi, comp
     if (std.mem.eql(u8, request, "xinput")) {
         if (os != .windows) @compileError("labelle-gamepad: `.source = .xinput` is Windows-only; use `.auto`");
         return @import("sources/xinput.zig");
+    }
+    if (std.mem.eql(u8, request, "android")) {
+        if (!android) @compileError("labelle-gamepad: `.source = .android` is Android-only; use `.auto`");
+        return @import("sources/android/android.zig");
     }
     if (std.mem.eql(u8, request, "sdl2")) {
         if (!@import("sources/sdl2.zig").supported(os, abi))
@@ -115,6 +122,7 @@ comptime {
 const null_source = @import("sources/null.zig");
 const linux_source = @import("sources/linux.zig").Source;
 const xinput_source = @import("sources/xinput.zig");
+const android_source = @import("sources/android/android.zig");
 const sdl2_source = @import("sources/sdl2.zig");
 const apple_gc_source = @import("sources/apple_gc.zig");
 
@@ -139,12 +147,20 @@ test "select: .auto and .xinput pick xinput on Windows" {
     try std.testing.expect(select(.linux, .gnu, "auto") != xinput_source);
 }
 
+test "select: .auto and .android pick the android source on Android only" {
+    try std.testing.expect(select(.linux, .android, "auto") == android_source);
+    try std.testing.expect(select(.linux, .androideabi, "auto") == android_source);
+    try std.testing.expect(select(.linux, .android, "android") == android_source);
+    try std.testing.expect(select(.linux, .gnu, "auto") != android_source);
+}
+
 test "select: .sdl2 is opt-in on Windows, desktop Linux and macOS" {
     try std.testing.expect(select(.windows, .gnu, "sdl2") == sdl2_source);
     try std.testing.expect(select(.linux, .gnu, "sdl2") == sdl2_source);
     try std.testing.expect(select(.macos, .none, "sdl2") == sdl2_source);
     try std.testing.expect(select(.windows, .gnu, "auto") != sdl2_source);
     try std.testing.expect(select(.linux, .gnu, "auto") != sdl2_source);
+    try std.testing.expect(select(.linux, .android, "auto") != sdl2_source);
 }
 
 test "the sdl2 source satisfies the contract on every host" {
@@ -163,7 +179,6 @@ test "select: .auto and .apple_gc pick GameController on macOS, iOS and tvOS" {
 }
 
 test "select: .auto falls back to the null source where no native source exists" {
-    try std.testing.expect(select(.linux, .android, "auto") == null_source);
     try std.testing.expect(select(.emscripten, .none, "auto") == null_source);
 }
 
@@ -196,4 +211,11 @@ test "the evdev source satisfies the contract on every host" {
     comptime assertContract(linux_source);
     try std.testing.expectEqualStrings("evdev", linux_source.name);
     _ = @import("sources/linux.zig");
+}
+
+test "the android source satisfies the contract on every host" {
+    comptime assertContract(android_source);
+    try std.testing.expectEqualStrings("android", android_source.name);
+    _ = @import("sources/android/android.zig");
+    _ = @import("sources/android/state.zig");
 }

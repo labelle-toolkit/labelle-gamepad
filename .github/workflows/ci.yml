@@ -23,7 +23,7 @@ jobs:
 
       - name: Format
         if: runner.os == 'Linux'
-        run: zig fmt --check build.zig build.zig.zon src tests tools
+        run: zig fmt --check build.zig build.zig.zon plugin.hook.zig src tests tools
 
       - name: Test
         run: zig build test --summary all
@@ -55,7 +55,15 @@ jobs:
           version: 0.17.1
 
       - name: Compile the tests for ${{ matrix.target }}
-        run: zig build check -Dtarget=${{ matrix.target }} --summary all
+        shell: bash
+        run: |
+          extra=()
+          # Android: also compile the JNI glue against the runner's NDK. An
+          # empty or wrong path fails the step instead of skipping the glue.
+          if [[ "${{ matrix.target }}" == *-android* ]]; then
+            extra+=("-Dandroid_ndk=${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}")
+          fi
+          zig build check -Dtarget=${{ matrix.target }} "${extra[@]}" --summary all
 
   # Linux evdev source at runtime, with no hardware: uinput creates two
   # virtual pads, and tools/evdev_probe.zig watches them through the
