@@ -194,10 +194,13 @@ const quirk_table = [_]QuirkEntry{
     .{ .name_substr = "DualSense", .quirk = .{ .right_stick = .z_rz, .triggers = .gas_brake } },
     .{ .name_substr = "DualShock", .quirk = .{ .right_stick = .z_rz, .triggers = .gas_brake } },
     .{ .name_substr = "Wireless Controller", .quirk = .{ .right_stick = .z_rz, .triggers = .gas_brake } },
-    // Nintendo Switch Pro / 8BitDo in Android mode: standard right stick, but
-    // several report L2/R2 on Z/RZ rather than the dedicated trigger axes.
-    .{ .name_substr = "Pro Controller", .quirk = .{ .right_stick = .z_rz, .triggers = .z_rz } },
-    .{ .name_substr = "8BitDo", .quirk = .{ .right_stick = .z_rz, .triggers = .z_rz } },
+    // Nintendo Switch Pro / 8BitDo in Android mode: right stick on Z/RZ, and
+    // ZL/ZR (L2/R2) are digital BUTTON_L2/R2 keys with no analog axis (AOSP
+    // Vendor_057e_Product_2009.kl, Vendor_2dc8_Product_6101.kl). Triggers must
+    // NOT share Z/RZ with the stick, so they keep the default pair (which also
+    // lets adaptive routing pick GAS/BRAKE on a variant that reports those).
+    .{ .name_substr = "Pro Controller", .quirk = .{ .right_stick = .z_rz, .triggers = .ltrigger_rtrigger } },
+    .{ .name_substr = "8BitDo", .quirk = .{ .right_stick = .z_rz, .triggers = .ltrigger_rtrigger } },
     // Generic/older HID gamepads that route the right stick onto RX/RY.
     .{ .name_substr = "Generic", .quirk = .{ .right_stick = .rx_ry, .triggers = .ltrigger_rtrigger } },
 };
@@ -288,8 +291,8 @@ const Device = struct {
     /// despite full pulls. The first time we see real signal on either the
     /// LTRIGGER/RTRIGGER pair or the GAS/BRAKE pair we latch that choice and it
     /// overrides the quirk for trigger reads. Null until observed (→ quirk
-    /// default). Only distinguishes those two pairs; Z/RZ-routed triggers
-    /// (e.g. some Switch pads) stay on the quirk and are never auto-flipped.
+    /// default). Only distinguishes those two pairs; an explicit `.z_rz`
+    /// trigger quirk stays on the quirk and is never auto-flipped.
     trigger_override: ?TriggerSource = null,
 
     /// Recompute `buttons_down` from the two input sources. Non-dpad buttons
@@ -566,7 +569,8 @@ test "gas_brake quirk maps triggers to GAS/BRAKE" {
 test "quirkForName matches known families and defaults otherwise" {
     try std.testing.expectEqual(TriggerSource.gas_brake, quirkForName("Sony DualSense Wireless Controller").triggers);
     try std.testing.expectEqual(RightStickSource.rx_ry, quirkForName("Generic USB Gamepad").right_stick);
-    try std.testing.expectEqual(TriggerSource.z_rz, quirkForName("Nintendo Switch Pro Controller").triggers);
+    try std.testing.expectEqual(TriggerSource.ltrigger_rtrigger, quirkForName("Nintendo Switch Pro Controller").triggers);
+    try std.testing.expectEqual(RightStickSource.z_rz, quirkForName("8BitDo SN30 Pro").right_stick);
     // Unknown → defaults.
     const def = quirkForName("Totally Unknown Pad");
     try std.testing.expectEqual(RightStickSource.z_rz, def.right_stick);
@@ -655,7 +659,7 @@ test "state: trigger routing stays on the quirk when LTRIGGER/RTRIGGER are real"
     try std.testing.expectEqual(@as(f32, 0.7), axisValue(uid, AXIS_RIGHT_TRIGGER));
 }
 
-test "state: explicit gas_brake/z_rz quirks are never auto-overridden by stray LTRIGGER" {
+test "state: explicit gas_brake quirk is never auto-overridden by stray LTRIGGER" {
     // DualSense → explicit gas_brake. A stray reading on LTRIGGER/RTRIGGER must
     // NOT flip it to ltrigger_rtrigger (the real triggers live on GAS/BRAKE).
     table = .{};
@@ -669,15 +673,38 @@ test "state: explicit gas_brake/z_rz quirks are never auto-overridden by stray L
     // Reads still resolve via gas_brake → left trigger from BRAKE, not LTRIGGER.
     try std.testing.expectEqual(@as(f32, 0.6), axisValue(ds_uid, AXIS_LEFT_TRIGGER));
 
-    // Switch Pro → explicit z_rz triggers; also never auto-flipped.
-    const pro: i32 = 21;
-    const pro_uid: u32 = @bitCast(pro);
-    setDeviceQuirkByName(pro, "Nintendo Switch Pro Controller"); // z_rz triggers
+    // An explicit z_rz trigger quirk is also never auto-flipped.
+    const zt: i32 = 21;
+    const zt_uid: u32 = @bitCast(zt);
+    setDeviceQuirkByName(zt, "Pad");
+    table.find(zt).?.quirk = .{ .right_stick = .rx_ry, .triggers = .z_rz };
     var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
     axes[FA_LTRIGGER] = 1.0; // stray on LTRIGGER must not override z_rz
     axes[FA_Z] = 0.4; // real left trigger on Z
-    applyMotion(pro, axes);
-    try std.testing.expectEqual(@as(f32, 0.4), axisValue(pro_uid, AXIS_LEFT_TRIGGER));
+    applyMotion(zt, axes);
+    try std.testing.expectEqual(@as(f32, 0.4), axisValue(zt_uid, AXIS_LEFT_TRIGGER));
+}
+
+test "state: Switch Pro / 8BitDo right stick does not read as triggers" {
+    table = .{};
+    const names = [_][]const u8{ "Nintendo Switch Pro Controller", "8BitDo SN30 Pro" };
+    for (names, 0..) |name, i| {
+        const id: i32 = 30 + @as(i32, @intCast(i));
+        const uid: u32 = @bitCast(id);
+        setDeviceQuirkByName(id, name);
+        // Right stick fully right and down (Z/RZ), triggers untouched.
+        var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+        axes[FA_Z] = 1.0;
+        axes[FA_RZ] = 1.0;
+        applyMotion(id, axes);
+        try std.testing.expectEqual(@as(f32, 1.0), axisValue(uid, AXIS_RIGHT_X));
+        try std.testing.expectEqual(@as(f32, 1.0), axisValue(uid, AXIS_RIGHT_Y));
+        try std.testing.expectEqual(@as(f32, 0), axisValue(uid, AXIS_LEFT_TRIGGER));
+        try std.testing.expectEqual(@as(f32, 0), axisValue(uid, AXIS_RIGHT_TRIGGER));
+        const snap = snapshot(uid);
+        try std.testing.expect(!snap.buttons[BTN_LEFT_TRIGGER_2]);
+        try std.testing.expect(!snap.buttons[BTN_RIGHT_TRIGGER_2]);
+    }
 }
 
 test "state: hat axis synthesizes dpad buttons" {

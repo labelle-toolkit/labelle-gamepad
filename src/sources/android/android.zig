@@ -81,7 +81,8 @@ pub const MAX_PADS = 8;
 
 /// Without the Java listener, re-enumerate the input devices every this many
 /// `pollEvents` calls (about twice a second at 60 fps). Startup enumeration
-/// already ran in `init`.
+/// already ran in `init`. With the listener, do the same only while a device
+/// refused for lack of a record waits to be offered again.
 pub const POLL_EVERY_N_CALLS: u32 = 30;
 
 const MAX_BUTTONS = state.MAX_BUTTONS;
@@ -232,6 +233,11 @@ var lock: state.SpinLock = .{};
 var initialized: bool = false;
 var jni_started: bool = false;
 var poll_countdown: u32 = 0;
+/// Set when `deviceAdded` refused a device because every record was taken.
+/// The JNI glue leaves a refused device unknown and only a re-enumeration
+/// offers it again, so `pollDue` keeps polling while this is set, even with
+/// the Java listener active (its callbacks never repeat an add).
+var refused_pending = std.atomic.Value(bool).init(false);
 
 fn findLocked(device_id: i32) ?*Pad {
     for (&pads) |*p| {
@@ -276,6 +282,7 @@ pub fn deviceAdded(device_id: i32, sources: i32, name_text: []const u8, descript
         } orelse {
             if (!builtin.is_test)
                 std.log.scoped(.gamepad).warn("android: more than {d} controllers, device {d} ignored for now", .{ MAX_PADS, device_id });
+            refused_pending.store(true, .release);
             return false;
         };
         p.setName(name_text);
@@ -386,18 +393,28 @@ fn startJni() void {
     }
 }
 
-/// Without the Java listener, re-enumerate every `POLL_EVERY_N_CALLS` calls.
+/// Re-enumerate every `POLL_EVERY_N_CALLS` calls when `pollDue` says so.
 fn pollJni() void {
     if (comptime is_android) {
         if (!jni_started) return;
-        if (ndk.labelle_gamepad_android_listener_active() != 0) return;
-        if (poll_countdown > 0) {
-            poll_countdown -= 1;
-            return;
-        }
-        poll_countdown = POLL_EVERY_N_CALLS;
-        ndk.labelle_gamepad_android_poll();
+        if (pollDue(ndk.labelle_gamepad_android_listener_active() != 0))
+            ndk.labelle_gamepad_android_poll();
     }
+}
+
+/// One `pollEvents` tick of the re-enumeration throttle. True when the JNI
+/// glue should re-enumerate now: every `POLL_EVERY_N_CALLS` calls without the
+/// Java listener, and with it only while a refused device waits. Clears the
+/// refusal it is about to retry: a device refused again sets it again.
+fn pollDue(listener_active: bool) bool {
+    if (listener_active and !refused_pending.load(.acquire)) return false;
+    if (poll_countdown > 0) {
+        poll_countdown -= 1;
+        return false;
+    }
+    poll_countdown = POLL_EVERY_N_CALLS;
+    refused_pending.store(false, .release);
+    return true;
 }
 
 // ── The source contract ────────────────────────────────────────────────
@@ -421,6 +438,7 @@ pub fn deinit() void {
     jni_started = false;
     initialized = false;
     poll_countdown = 0;
+    refused_pending.store(false, .release);
     lock.lock();
     pads = @splat(.{});
     lock.unlock();
@@ -815,4 +833,42 @@ test "android: a 9th pad's input does not take a record, and it is accepted late
     var evs: [4]GamepadEvent = undefined;
     try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
     try testing.expectEqualStrings("Ninth", evs[0].nameSlice());
+}
+
+test "android: with the Java listener, a refused device makes the glue re-enumerate" {
+    fresh();
+    defer deinit();
+
+    // With the listener and nothing refused, never poll.
+    for (0..2 * POLL_EVERY_N_CALLS) |_| try testing.expect(!pollDue(true));
+
+    for (0..MAX_PADS) |i| try testing.expect(deviceAdded(@intCast(800 + i), PAD_SOURCES, "Pad", "d"));
+    _ = drain();
+    try testing.expect(!deviceAdded(900, PAD_SOURCES, "Ninth", "d900"));
+
+    // A refusal makes polling due (throttled), so the glue offers it again.
+    var polls: usize = 0;
+    for (0..POLL_EVERY_N_CALLS + 1) |_| polls += @intFromBool(pollDue(true));
+    try testing.expectEqual(@as(usize, 1), polls);
+
+    // Still full: the retried add is refused again and polling stays due.
+    try testing.expect(!deviceAdded(900, PAD_SOURCES, "Ninth", "d900"));
+    deviceRemoved(800);
+    _ = drain();
+    polls = 0;
+    for (0..POLL_EVERY_N_CALLS + 1) |_| polls += @intFromBool(pollDue(true));
+    try testing.expectEqual(@as(usize, 1), polls);
+
+    // That retry finds a free record; with nothing refused, polling stops.
+    try testing.expect(deviceAdded(900, PAD_SOURCES, "Ninth", "d900"));
+    for (0..2 * POLL_EVERY_N_CALLS) |_| try testing.expect(!pollDue(true));
+}
+
+test "android: without the Java listener, re-enumerate every POLL_EVERY_N_CALLS calls" {
+    fresh();
+    defer deinit();
+
+    var polls: usize = 0;
+    for (0..3 * POLL_EVERY_N_CALLS + 3) |_| polls += @intFromBool(pollDue(false));
+    try testing.expectEqual(@as(usize, 3), polls);
 }

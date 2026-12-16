@@ -105,9 +105,15 @@ static jmethodID g_mid_get_sources = NULL;     // InputDevice.getSources()
 // this so no `connected`/`disconnected` is emitted twice for one id. Android
 // exposes only a handful of input devices at once, so a small fixed array is
 // ample (kept larger than MAX_DEVICES to tolerate transient churn).
+//
+// The listener callbacks run on the main Looper while init, the polling
+// fallback and shutdown run on the game thread, and the Zig side may poll
+// while the listener is active (to re-offer a device it refused). Every
+// reconcile therefore holds `g_known_lock`.
 #define LBL_MAX_TRACKED 32
 static jint g_known_ids[LBL_MAX_TRACKED];
 static int g_known_count = 0;
+static pthread_mutex_t g_known_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int lbl_is_known(jint id) {
     for (int i = 0; i < g_known_count; i++) {
@@ -252,7 +258,9 @@ static void JNICALL
 lbl_native_on_device_added(
     JNIEnv *env, jobject thiz, jint device_id) {
     (void)thiz;
+    pthread_mutex_lock(&g_known_lock);
     probe_and_emit_add(env, device_id);
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 static void JNICALL
@@ -260,7 +268,9 @@ lbl_native_on_device_removed(
     JNIEnv *env, jobject thiz, jint device_id) {
     (void)env;
     (void)thiz;
+    pthread_mutex_lock(&g_known_lock);
     emit_removed(device_id);
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 static void JNICALL
@@ -271,9 +281,11 @@ lbl_native_on_device_changed(
     // it is no longer a gamepad but we had reported it, treat the change as a
     // removal.
     (void)thiz;
+    pthread_mutex_lock(&g_known_lock);
     if (!probe_and_emit_add(env, device_id)) {
         emit_removed(device_id);
     }
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 // ── Thread attachment ───────────────────────────────────────────────────────
@@ -375,9 +387,11 @@ static void enumerate_existing(JNIEnv *env) {
     jsize n = (*env)->GetArrayLength(env, ids);
     jint *elems = (*env)->GetIntArrayElements(env, ids, NULL);
     if (elems != NULL) {
+        pthread_mutex_lock(&g_known_lock);
         for (jsize i = 0; i < n; i++) {
             probe_and_emit_add(env, elems[i]);
         }
+        pthread_mutex_unlock(&g_known_lock);
         (*env)->ReleaseIntArrayElements(env, ids, elems, JNI_ABORT);
     }
     (*env)->DeleteLocalRef(env, ids);
@@ -647,6 +661,7 @@ void labelle_gamepad_android_poll(void) {
     // disconnected controller drops out of getInputDeviceIds(). Collect first,
     // then emit — emit_removed() mutates g_known_ids, so we must not iterate it
     // while it changes.
+    pthread_mutex_lock(&g_known_lock);
     jint to_remove[LBL_MAX_TRACKED];
     int rm = 0;
     for (int i = 0; i < g_known_count; i++) {
@@ -667,10 +682,16 @@ void labelle_gamepad_android_poll(void) {
     }
 
     // Addition sweep: probe every current id; probe_and_emit_add() no-ops for
-    // non-gamepads and already-known pads, so only genuine new pads emit.
+    // non-gamepads and already-known pads, so only genuine new pads emit. A
+    // known id that is no longer a gamepad (it kept its id but lost its
+    // GAMEPAD/JOYSTICK sources) is removed, as in the listener's "changed"
+    // path; emit_removed() no-ops for ids we never reported.
     for (jsize j = 0; j < n; j++) {
-        probe_and_emit_add(env, elems[j]);
+        if (!probe_and_emit_add(env, elems[j])) {
+            emit_removed(elems[j]);
+        }
     }
+    pthread_mutex_unlock(&g_known_lock);
 
     (*env)->ReleaseIntArrayElements(env, ids, elems, JNI_ABORT);
     (*env)->DeleteLocalRef(env, ids);
@@ -734,7 +755,9 @@ static void shutdown_with_env(JNIEnv *env) {
         (*env)->DeleteGlobalRef(env, g_input_device_cls);
         g_input_device_cls = NULL;
     }
+    pthread_mutex_lock(&g_known_lock);
     g_known_count = 0;
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 #else  // !__ANDROID__
