@@ -408,6 +408,12 @@ fn refresh() void {
         const p = &pads[slot];
         p.controller = c;
         p.instance_id = id;
+        // A new controller starts from rest: nothing carried over from the
+        // slot's previous controller, so a button held on both still reads
+        // as a press on the new one.
+        p.prev_buttons = @splat(false);
+        p.cur_buttons = @splat(false);
+        p.axes = @splat(0);
         const label: []const u8 = if (sdl.SDL_GameControllerName(c)) |s| std.mem.span(s) else "";
         p.name_len = @min(label.len, p.name_buf.len);
         @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
@@ -831,6 +837,28 @@ test "sdl2: a pad in a reused slot reads idle until both pending edges are deliv
     try testing.expectEqualStrings("Fresh Pad", evs[1].nameSlice());
     update();
     try testing.expect(isAvailable(3));
+    try testing.expect(isButtonPressed(3, btn(.right_face_down)));
+}
+
+test "sdl2: a pad reusing a slot gets no buttons from the slot's previous pad" {
+    Fake.install();
+    defer deinit();
+
+    var full: [MAX_PADS]*Fake.Device = undefined;
+    for (&full) |*d| d.* = Fake.plug("Pad");
+    full[3].buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    try testing.expectEqual(@as(usize, MAX_PADS), drain());
+    update();
+    try testing.expect(isButtonDown(3, btn(.right_face_down)));
+
+    // Swap slot 3's pad for one also holding A; both edges are delivered in
+    // the same drain, before the next update.
+    full[3].present = false;
+    const fresh = Fake.plug("Fresh Pad");
+    fresh.buttons[@intCast(SDL_CONTROLLER_BUTTON_A)] = 1;
+    try testing.expectEqual(@as(usize, 2), drain());
+    try testing.expectEqual(@as(usize, 3), slotForInstance(fresh.id).?);
+    update();
     try testing.expect(isButtonPressed(3, btn(.right_face_down)));
 }
 
