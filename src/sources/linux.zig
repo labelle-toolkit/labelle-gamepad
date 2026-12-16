@@ -167,6 +167,7 @@ const Udev = struct {
     udev_device_get_sysname: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
     udev_device_get_syspath: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
     udev_device_get_parent_with_subsystem_devtype: *const fn (*c.udev_device, [*:0]const u8, ?[*:0]const u8) callconv(.c) ?*c.udev_device,
+    udev_device_get_driver: *const fn (*c.udev_device) callconv(.c) ?[*:0]const u8,
     udev_device_unref: *const fn (*c.udev_device) callconv(.c) ?*c.udev_device,
 
     udev_monitor_new_from_netlink: *const fn (*c.udev, [*:0]const u8) callconv(.c) ?*c.udev_monitor,
@@ -325,8 +326,8 @@ const ABS_HAT0Y: u32 = 0x11;
 /// Kernel button code → canonical button. Geographic (physical-position)
 /// mapping per the Linux gamepad spec: BTN_SOUTH is the bottom face button
 /// regardless of vendor labels — the same physical-layout convention
-/// the SDL source uses. Real-pad label quirks (e.g. drivers that emit
-/// NORTH/WEST swapped) still need a check on real hardware.
+/// the SDL source uses. The `xpad` driver is the known exception, see
+/// `faceKeyToCanonical`.
 fn keyCodeToCanonical(code: u16) ?u32 {
     return switch (code) {
         KEY_BTN_SOUTH => Button.right_face_down,
@@ -381,6 +382,30 @@ fn normalizeAxis(ai: input_absinfo, is_trigger: bool) f32 {
     return if (is_trigger) unit else unit * 2.0 - 1.0;
 }
 
+/// `keyCodeToCanonical`, for a pad whose driver may break the gamepad spec.
+///
+/// The kernel's `xpad` driver (Xbox, Xbox 360, Xbox One/Series pads over
+/// USB) reports the X button, on the left, as `BTN_X`, and Y, on top, as
+/// `BTN_Y`. `input-event-codes.h` defines `BTN_X` as `BTN_NORTH` and
+/// `BTN_Y` as `BTN_WEST`, so read by position they come out swapped (#14).
+/// SDL's database fixes the same pads with `x:b2,y:b3`. The XInput source
+/// reads X as `right_face_left` and Y as `right_face_up`; this keeps a pad
+/// the same on both.
+fn faceKeyToCanonical(code: u16, xpad: bool) ?u32 {
+    if (xpad) switch (code) {
+        KEY_BTN_NORTH => return Button.right_face_left,
+        KEY_BTN_WEST => return Button.right_face_up,
+        else => {},
+    };
+    return keyCodeToCanonical(code);
+}
+
+/// The input node is driven by `xpad`: the driver bound to its USB
+/// interface, as udev reports it.
+fn isXpadDriver(driver: ?[]const u8) bool {
+    return std.mem.eql(u8, driver orelse return false, "xpad");
+}
+
 fn bitmapHas(bits: []const u8, code: u16) bool {
     const byte = code / 8;
     if (byte >= bits.len) return false;
@@ -406,6 +431,8 @@ const Tracked = struct {
     name_len: u8 = 0,
     unavailable_reason: gamepad.UnavailableReason = .none,
     in_use: bool = false,
+    /// Driven by `xpad`, which reports X/Y as NORTH/WEST (#14).
+    xpad: bool = false,
 
     /// Open evdev fd for state sampling, kept for the device's
     /// whole tracked lifetime. -1 when the node couldn't be opened
@@ -637,7 +664,7 @@ const LinuxSource = struct {
         if (std.os.linux.errno(rc) != .SUCCESS) return;
         for (tracked_key_codes) |code| {
             if (bitmapHas(&bits, code)) {
-                if (keyCodeToCanonical(code)) |canonical| t.cur_buttons[canonical] = true;
+                if (faceKeyToCanonical(code, t.xpad)) |canonical| t.cur_buttons[canonical] = true;
             }
         }
     }
@@ -832,6 +859,7 @@ const LinuxSource = struct {
         t.guid = guid;
         t.device_key = device_key;
         t.fd = keep_fd;
+        t.xpad = isXpad(u, dev);
 
         const n = @min(dev_name.len, gamepad.NAME_CAPACITY);
         @memcpy(t.name[0..n], dev_name[0..n]);
@@ -955,6 +983,12 @@ const LinuxSource = struct {
             return deviceKeyFromSyspath(std.mem.span(path));
         }
         return 0;
+    }
+
+    fn isXpad(u: *const Udev, dev: *c.udev_device) bool {
+        const intf = u.udev_device_get_parent_with_subsystem_devtype(dev, "usb", "usb_interface") orelse return false;
+        const driver = u.udev_device_get_driver(intf) orelse return false;
+        return isXpadDriver(std.mem.span(driver));
     }
 
     fn allocSlot() ?usize {
@@ -1098,6 +1132,24 @@ test "keyCodeToCanonical: geographic face buttons + the full button set" {
     try std.testing.expectEqual(@as(?u32, null), keyCodeToCanonical(0x100)); // BTN_0: unmapped
     // Every tracked code maps somewhere (the sample loop relies on it).
     for (tracked_key_codes) |code| try std.testing.expect(keyCodeToCanonical(code) != null);
+}
+
+test "faceKeyToCanonical: xpad's X (BTN_X = NORTH) and Y (BTN_Y = WEST) read by position (#14)" {
+    // xpad: the X button (left) arrives as BTN_X, the Y button (top) as BTN_Y.
+    try std.testing.expectEqual(@as(?u32, Button.right_face_left), faceKeyToCanonical(KEY_BTN_NORTH, true));
+    try std.testing.expectEqual(@as(?u32, Button.right_face_up), faceKeyToCanonical(KEY_BTN_WEST, true));
+    // A and B, and every other button, are as for any pad.
+    try std.testing.expectEqual(@as(?u32, Button.right_face_down), faceKeyToCanonical(KEY_BTN_SOUTH, true));
+    try std.testing.expectEqual(@as(?u32, Button.right_face_right), faceKeyToCanonical(KEY_BTN_EAST, true));
+    try std.testing.expectEqual(keyCodeToCanonical(KEY_BTN_TL), faceKeyToCanonical(KEY_BTN_TL, true));
+    // Other drivers follow the gamepad spec.
+    try std.testing.expectEqual(@as(?u32, Button.right_face_up), faceKeyToCanonical(KEY_BTN_NORTH, false));
+    try std.testing.expectEqual(@as(?u32, Button.right_face_left), faceKeyToCanonical(KEY_BTN_WEST, false));
+
+    try std.testing.expect(isXpadDriver("xpad"));
+    try std.testing.expect(!isXpadDriver("usbhid"));
+    try std.testing.expect(!isXpadDriver("xpadneo"));
+    try std.testing.expect(!isXpadDriver(null));
 }
 
 test "normalizeAxis: sticks to [-1,1], triggers to [0,1], degenerate range to 0" {

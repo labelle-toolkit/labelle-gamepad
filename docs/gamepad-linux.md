@@ -26,6 +26,12 @@ Button positions are geographic (the Linux gamepad spec): `BTN_SOUTH` is
 `left_face_*` buttons, and an analog trigger past 0.5 also reads as its
 `*_trigger_2` button.
 
+One driver breaks the spec: `xpad` (Xbox, Xbox 360 and Xbox One/Series pads
+over USB) reports the X button, on the left, as `BTN_X`, which the kernel
+defines as `BTN_NORTH`, and Y, on top, as `BTN_Y` (`BTN_WEST`). For pads
+whose USB interface is bound to `xpad`, the source reads those two the other
+way round, so X is `right_face_left` and Y `right_face_up`, as on Windows.
+
 ## Build requirement: none
 
 libudev is **not** a build-time dependency. The source loads it at
