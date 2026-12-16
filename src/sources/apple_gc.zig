@@ -36,11 +36,16 @@
 //! * **Siri Remote.** A controller with only the micro profile is a
 //!   `.dpad_remote`: its touch surface reads as the d-pad buttons and the
 //!   left stick, `buttonA` (click) as `right_face_down`, `buttonX`
-//!   (play/pause) as `right_face_left`, and Menu as `middle_right`.
+//!   (play/pause) as `right_face_left`, and Menu as `middle_right`. Two
+//!   system defaults apply: the micro d-pad is relative by default
+//!   (`reportsAbsoluteDpadValues` is off, so a touch reads from where the
+//!   finger landed), and tvOS keeps Menu for itself (it leaves the app)
+//!   unless the game's view controller turns
+//!   `controllerUserInteractionEnabled` off. The source changes neither.
 //! * **Identity.** GameController gives no stable hardware id, so `guid` is
 //!   always null. The name is `vendorName`; `type_hint` comes from
-//!   `productCategory` (macOS 11+, iOS 14+) and then `vendorName`, through
-//!   `mapping.typeHintFromName`.
+//!   `productCategory` (macOS 11+, iOS 14+) when present, else from
+//!   `vendorName`, through `mapping.typeHintFromName`.
 //!
 //! Everything runs on the caller's thread, and every Objective-C call is
 //! wrapped in an autorelease pool, so polling each frame does not leak. On
@@ -48,9 +53,10 @@
 //! Apple-only), so its slot, diff, edge and idle logic is unit-tested on every
 //! host against a fake `Provider`.
 //!
-//! macOS notes: GameController delivers controller discovery and input
-//! through the app's main run loop, which every windowed game runs. It only
-//! reports input while the app is in the foreground.
+//! GameController discovers pads asynchronously, through the app's main run
+//! loop, which every windowed game runs. At launch the list is empty: pads
+//! already plugged in arrive a few frames later, as connect events. It
+//! reports input only while the app is in the foreground.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -371,6 +377,8 @@ const Objc = struct {
     }
 
     fn release(h: Handle) void {
+        const pool = pool_push();
+        defer pool_pop(pool);
         send(void, @ptrFromInt(h), sel.release);
     }
 
@@ -480,6 +488,7 @@ pub fn init() void {
 
 pub fn deinit() void {
     if (provider) |p| {
+        // Each `release` runs in its own autorelease pool (see `Objc`).
         for (&pads) |*pad| if (pad.handle != 0) p.release(pad.handle);
     }
     provider = null;
@@ -583,8 +592,11 @@ pub fn pollEvents(out: []GamepadEvent) usize {
 }
 
 /// Snapshot of the connected pads. Diffs the controller list first, so it
-/// is current even before the first frame; the hotplug edge-ack state
-/// (`reported`) is left to `pollEvents`.
+/// matches what GameController lists right now, even before the first
+/// frame. GameController finds pads asynchronously, so at launch that list
+/// is empty and pads already plugged in show up a few frames later (as
+/// connect events too). The hotplug edge-ack state (`reported`) is left to
+/// `pollEvents`.
 pub fn describe(out: []GamepadDescription) usize {
     if (!initialized) init();
     refresh(false);
