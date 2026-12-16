@@ -286,8 +286,12 @@ pub fn pollEvents(out: []GamepadEvent) usize {
     return written;
 }
 
+/// Snapshot of the connected pads. Samples the slots first (like the evdev
+/// source), so it is current even before the first frame; the hotplug
+/// edge-ack state (`reported`) is left to `pollEvents`.
 pub fn describe(out: []GamepadDescription) usize {
     if (!initialized) init();
+    refresh();
     var n: usize = 0;
     for (&pads, 0..) |*p, i| {
         if (n == out.len) break;
@@ -441,6 +445,27 @@ test "xinput: connect and disconnect become events, with edge-ack" {
     try testing.expectEqual(@as(u32, 2), evs[0].slot);
     try testing.expect(!isAvailable(2));
     try testing.expectEqual(@as(usize, 0), describe(&descs));
+}
+
+test "xinput: describe is current before the first frame and keeps hotplug edges" {
+    Fake.install();
+    defer deinit();
+
+    Fake.present[3] = true;
+    var descs: [4]GamepadDescription = undefined;
+    try testing.expectEqual(@as(usize, 1), describe(&descs)); // no frame yet
+    try testing.expectEqual(@as(u32, 3), descs[0].slot);
+
+    // The connect edge describe saw is still delivered once.
+    var evs: [4]GamepadEvent = undefined;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+
+    // A disconnect between frames shows in describe, and its edge still fires.
+    Fake.present[3] = false;
+    try testing.expectEqual(@as(usize, 0), describe(&descs));
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
 }
 
 test "xinput: empty slots are probed at most once per interval" {
