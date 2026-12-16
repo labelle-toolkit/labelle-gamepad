@@ -10,7 +10,10 @@ const std = @import("std");
 ///
 /// Steps:
 ///   zig build test             run every unit test on the host
-///   zig build check -Dtarget=… compile the tests for another target (no run)
+///   zig build check -Dtarget=… compile the tests and the probe for another
+///                              target (no run)
+///   zig build probe            install zig-out/bin/evdev-probe, the Linux
+///                              runtime probe (tools/run_detection_check.sh)
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -21,10 +24,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The Linux evdev source loads libudev with dlopen. With libc linked,
+    // std.DynLib uses the system dlopen; without it Zig falls back to its
+    // minimal ELF loader, which cannot load libudev. Game binaries on Linux
+    // link libc anyway. Android (abi .android) has its own source.
+    const t = target.result;
+    const needs_libc = t.os.tag == .linux and t.abi != .android and t.abi != .androideabi;
+
     const gamepad_mod = b.addModule("labelle_gamepad", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = if (needs_libc) true else null,
         .imports = &.{
             .{ .name = "plugin_params", .module = params_mod },
         },
@@ -37,6 +48,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = if (needs_libc) true else null,
             .imports = &.{
                 .{ .name = "plugin_params", .module = params_mod },
             },
@@ -60,7 +72,23 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
 
-    const check_step = b.step("check", "Compile the tests for -Dtarget without running them");
+    // Linux runtime probe: the plugin's public API against uinput pads.
+    const probe = b.addExecutable(.{
+        .name = "evdev-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/evdev_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gamepad", .module = gamepad_mod },
+            },
+        }),
+    });
+    const probe_step = b.step("probe", "Install the Linux evdev runtime probe (tools/run_detection_check.sh)");
+    probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+
+    const check_step = b.step("check", "Compile the tests and the probe for -Dtarget without running them");
     check_step.dependOn(&unit_tests.step);
     check_step.dependOn(&api_tests.step);
+    check_step.dependOn(&probe.step);
 }

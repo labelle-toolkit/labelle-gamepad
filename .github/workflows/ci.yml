@@ -23,7 +23,7 @@ jobs:
 
       - name: Format
         if: runner.os == 'Linux'
-        run: zig fmt --check build.zig build.zig.zon src tests
+        run: zig fmt --check build.zig build.zig.zon src tests tools
 
       - name: Test
         run: zig build test --summary all
@@ -35,7 +35,9 @@ jobs:
       matrix:
         target:
           - x86_64-linux-gnu
+          - x86_64-linux-musl
           - aarch64-linux-gnu
+          - aarch64-linux-android
           - x86_64-windows-gnu
           - aarch64-macos
           - x86_64-macos
@@ -50,3 +52,27 @@ jobs:
 
       - name: Compile the tests for ${{ matrix.target }}
         run: zig build check -Dtarget=${{ matrix.target }} --summary all
+
+  # Linux evdev source at runtime, with no hardware: uinput creates two
+  # virtual pads, and tools/evdev_probe.zig watches them through the
+  # plugin's public API (moved from labelle-core's gamepad-runtime job).
+  gamepad-runtime:
+    name: Linux evdev runtime check (uinput)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install python3-evdev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-evdev
+
+      - name: Run detection + state harness
+        run: |
+          sudo modprobe uinput
+          sudo --preserve-env=PATH bash tools/run_detection_check.sh

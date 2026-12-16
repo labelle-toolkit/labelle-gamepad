@@ -12,6 +12,8 @@
         "build.zig.zon",
         "plugin.labelle",
         "src",
+        "docs",
+        "share",
         "README.md",
     },
 }
