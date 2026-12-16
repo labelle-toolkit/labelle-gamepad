@@ -58,7 +58,7 @@ The assembler validates `.params` against `.params_schema` in
 ```zig
 const gamepad = @import("gamepad");
 
-pub fn tick(game: anytype, state: anytype, _: anytype, dt: f32) void {
+pub fn tick(game: anytype, _: anytype, _: anytype, _: f32) void {
     if (gamepad.isButtonPressed(0, .right_face_down)) jump(game);
     const x = gamepad.axisValue(0, .left_x); // sticks [-1, 1], triggers [0, 1]
     if (gamepad.isButtonDown(0, .left_trigger_2)) aim(game, x);
@@ -117,12 +117,14 @@ fields of the `engine.*` event it replaces, so migrating is a rename.
 
 The plugin pumps its source once per frame: it drains hotplug edges, emits
 the events, samples button and axis state, and advances the
-ControllerManager. Input must keep flowing while the game is paused, so the
-pump belongs in the engine's always-run `Systems.frameBegin` phase
+ControllerManager. Input must keep flowing on every frame, so the pump
+belongs in the engine's always-run `Systems.frameBegin` phase
 ([labelle-engine#957](https://github.com/labelle-toolkit/labelle-engine/issues/957)).
-Until an engine release calls it, the plugin uses `Systems.tick` on active
-frames and `Systems.renderMeshes` on paused frames (it draws nothing there).
-Once `frameBegin` is called, the plugin uses only that.
+Until an engine release calls it, the plugin uses `Systems.tick`, which the
+generated loop calls when `dt * time_scale > 0` (the paused flag does not
+stop it), and `Systems.renderMeshes` on frames where `tick` did not run,
+i.e. at time scale 0 (it draws nothing there). Once `frameBegin` is called,
+the plugin uses only that.
 
 The plugin has no build dependencies: it talks to the game through
 `anytype`, and native sources load their platform libraries at runtime.

@@ -16,21 +16,24 @@
 //! duck-typed: it is a pointer to anything with
 //! `emitEngineEvent(comptime tag, payload)` (the engine's generic, comptime-
 //! gated event emit; it folds away when no flow listens to `tag`). The
-//! optional `setPaused(bool)` and `elapsedSeconds() f64` are used when
-//! present. Nothing here imports labelle-engine.
+//! optional `setPaused(bool)`, `isPaused() bool` and `elapsedSeconds() f64`
+//! are used when present. Nothing here imports labelle-engine.
 //!
 //! ## When it runs
 //!
-//! Input must keep flowing while the game is paused (pause menus, and the
-//! auto-pause that lifts on reconnect). The engine's always-run plugin
-//! phase, `Systems.frameBegin`, is not released yet
-//! (labelle-toolkit/labelle-engine#957). Until it is, the plugin bridges
-//! with the hooks that exist today. The generated loop runs, per frame,
-//! `Systems.tick` (only while not paused), then `g.tick`, then the render
-//! pass with `Systems.renderMeshes` (paused or not). So `bridgeTick` always
-//! pumps and marks the frame, and `bridgeRender` pumps only when no tick ran
-//! this frame, i.e. while paused. The source is pumped once per frame. The
-//! first `frameBegin` call switches the bridge off for good.
+//! Input must keep flowing on every frame, whatever the game's clock does
+//! (pause menus, slow motion, and the auto-pause that lifts on reconnect).
+//! The engine's always-run plugin phase, `Systems.frameBegin`, is not
+//! released yet (labelle-toolkit/labelle-engine#957). Until it is, the
+//! plugin bridges with the hooks that exist today. The generated loop runs,
+//! per frame, `Systems.tick` only when `scaled_dt = dt * time_scale > 0`
+//! (the gate is the time scale, NOT the paused flag: a game paused with
+//! `setPaused(true)` at time_scale 1 still ticks plugins), then `g.tick`,
+//! then the render pass with `Systems.renderMeshes`, which runs every
+//! rendered frame. So `bridgeTick` always pumps and marks the frame, and
+//! `bridgeRender` pumps only when no tick ran this frame, i.e. when the
+//! time scale is 0. The source is pumped once per frame. The first
+//! `frameBegin` call switches the bridge off for good.
 //!
 //! TODO(labelle-toolkit/labelle-engine#957): once every supported engine
 //! calls `Systems.frameBegin`, drop the `tick`/`renderMeshes` bridge.
@@ -51,10 +54,22 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
         pub const SourceType = Source;
         pub const ManagerType = Manager;
 
+        comptime {
+            // One poll round adds at most `drain_capacity` manager events,
+            // and `advance` at most one loss per player; both are drained
+            // before the next batch can arrive.
+            if (Manager.event_capacity < drain_capacity + Manager.capacity_players)
+                @compileError("ControllerManager event buffer is smaller than one pump round");
+        }
+
         manager: Manager = Manager.init(.{}),
         /// Opt-in: a real `player_controller_lost` pauses the game, and it
         /// resumes once every player has a controller again. Off by default.
         auto_pause_on_lost: bool = false,
+        /// True while a pause is in effect that THIS driver started. A
+        /// reconnect only lifts a pause the driver owns, never a pause the
+        /// game set itself.
+        auto_paused: bool = false,
         source_ready: bool = false,
         /// Set by the first `frameBegin`; turns the tick/renderMeshes bridge off.
         frame_begin_seen: bool = false,
@@ -81,8 +96,9 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
             self.pump(game, dt);
         }
 
-        /// Bridge pump from `Systems.tick` (active frames only). Pumps, and
-        /// tells `bridgeRender` that this frame is done.
+        /// Bridge pump from `Systems.tick`, which the generated loop calls
+        /// only when `dt * time_scale > 0` (it still runs while the paused
+        /// flag is set). Pumps, and tells `bridgeRender` this frame is done.
         pub fn bridgeTick(self: *Self, game: anytype, dt: f32) void {
             if (self.frame_begin_seen) return;
             self.ticked_this_frame = true;
@@ -90,8 +106,8 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
         }
 
         /// Bridge pump from `Systems.renderMeshes` (every rendered frame).
-        /// Pumps only when `bridgeTick` did not run this frame (the game is
-        /// paused), so a paused game still sees reconnects.
+        /// Pumps only when `bridgeTick` did not run this frame (time scale
+        /// 0), so a frozen game still sees hotplug and input.
         pub fn bridgeRender(self: *Self, game: anytype) void {
             if (self.frame_begin_seen) return;
             if (self.ticked_this_frame) {
@@ -105,17 +121,30 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
         pub fn pump(self: *Self, game: anytype, dt: f32) void {
             self.init();
 
+            // Stamp this frame's disconnects with this frame's time, not
+            // the previous pump's: after a long frame the debounce window
+            // must still start when the disconnect was seen.
+            const t = self.now(game, dt);
+            self.manager.setNow(t);
+
+            // Events queued by the players API since the last pump.
+            self.drainManager(game);
+
+            // Drain the manager after every poll round, so one round's
+            // edges (at most `drain_capacity` manager events) can never
+            // overflow its fixed event buffer.
             var buf: [drain_capacity]types.GamepadEvent = undefined;
             var round: usize = 0;
             while (round < max_drain_rounds) : (round += 1) {
                 const n = Source.pollEvents(&buf);
                 for (buf[0..n]) |ev| self.handleHotplug(game, ev);
+                self.drainManager(game);
                 if (n < buf.len) break;
             }
 
             Source.update();
 
-            self.manager.advance(self.now(game, dt));
+            self.manager.advance(t);
             self.drainManager(game);
         }
 
@@ -164,7 +193,12 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
                     }),
                     .player_controller_lost => |p| {
                         emit(game, "gamepad__player_controller_lost", .{ .player = p.player });
-                        if (self.auto_pause_on_lost) setPaused(game, true);
+                        // Pause only a running game, and remember that we
+                        // did: a pause the game already had is not ours.
+                        if (self.auto_pause_on_lost and !self.auto_paused and !isPaused(game)) {
+                            setPaused(game, true);
+                            self.auto_paused = true;
+                        }
                     },
                     .player_controller_restored => |p| {
                         emit(game, "gamepad__player_controller_restored", .{
@@ -174,7 +208,10 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
                         // Resume only once NO player is still waiting: with
                         // several lost pads the game stays paused until the
                         // last one is back.
-                        if (self.auto_pause_on_lost and !self.anyPlayerWaiting()) setPaused(game, false);
+                        if (self.auto_paused and !self.anyPlayerWaiting()) {
+                            setPaused(game, false);
+                            self.auto_paused = false;
+                        }
                     },
                 }
             }
@@ -190,7 +227,7 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
             return false;
         }
 
-        /// The debounce clock: the game's pause-aware gameplay clock when it
+        /// The debounce clock (read once per pump): the game's pause-aware gameplay clock when it
         /// has one (a debounce window then holds behind a pause menu, as in
         /// the engine), else the sum of the `dt`s the pump was given.
         fn now(self: *Self, game: anytype, dt: f32) f64 {
@@ -217,4 +254,10 @@ fn emit(game: anytype, comptime tag: []const u8, payload: anytype) void {
 fn setPaused(game: anytype, paused: bool) void {
     const G = GameType(@TypeOf(game));
     if (comptime @hasDecl(G, "setPaused")) game.setPaused(paused);
+}
+
+fn isPaused(game: anytype) bool {
+    const G = GameType(@TypeOf(game));
+    if (comptime @hasDecl(G, "isPaused")) return game.isPaused();
+    return false;
 }

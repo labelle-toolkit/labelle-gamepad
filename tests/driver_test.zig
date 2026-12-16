@@ -129,17 +129,17 @@ test "auto-pause is off by default" {
     try testing.expect(!g.paused);
 }
 
-test "bridge: tick pumps, the same frame's renderMeshes does not, a paused frame's does" {
+test "bridge: tick pumps, the same frame's renderMeshes does not, a time-scale-0 frame's does" {
     var d = fresh();
     defer d.deinit();
     var g = FakeGame{};
 
-    // Active frame: tick, then render.
+    // Running frame (dt * time_scale > 0): tick, then render.
     d.bridgeTick(&g, 0.016);
     d.bridgeRender(&g);
     try testing.expectEqual(@as(usize, 1), Src.update_calls);
 
-    // Paused frames: no tick, render only. Each still pumps once.
+    // time_scale == 0: the loop skips tick, render only. Each still pumps once.
     d.bridgeRender(&g);
     d.bridgeRender(&g);
     try testing.expectEqual(@as(usize, 3), Src.update_calls);
@@ -150,7 +150,7 @@ test "bridge: tick pumps, the same frame's renderMeshes does not, a paused frame
     try testing.expectEqual(@as(usize, 5), Src.update_calls);
 }
 
-test "bridge: a paused game still sees the reconnect that lifts auto-pause" {
+test "bridge: a game paused by auto-pause still ticks plugins and sees the reconnect" {
     var d = fresh();
     defer d.deinit();
     d.auto_pause_on_lost = true;
@@ -166,10 +166,106 @@ test "bridge: a paused game still sees the reconnect that lifts auto-pause" {
     d.bridgeRender(&g);
     try testing.expect(g.paused);
 
-    // Paused: the loop skips tick; only the render pass runs.
+    // setPaused(true) leaves time_scale at 1, so the generated loop keeps
+    // calling Systems.tick: the reconnect arrives through bridgeTick.
+    Src.connect(0, "Pad", G1);
+    d.bridgeTick(&g, 0.016);
+    d.bridgeRender(&g);
+    try testing.expect(!g.paused);
+}
+
+test "bridge: at time scale 0 the render pass alone delivers the reconnect" {
+    var d = fresh();
+    defer d.deinit();
+    d.auto_pause_on_lost = true;
+    d.manager.config.debounce_lost_seconds = 0;
+    var g = FakeGame{};
+
+    Src.connect(0, "Pad", G1);
+    d.bridgeTick(&g, 0.016);
+    try d.manager.assign(0, 0);
+    Src.disconnect(0);
+    d.bridgeTick(&g, 0.016);
+    d.bridgeRender(&g);
+    try testing.expect(g.paused);
+
+    // The game also froze its clock: no tick, only render.
     Src.connect(0, "Pad", G1);
     d.bridgeRender(&g);
     try testing.expect(!g.paused);
+}
+
+test "auto-pause never lifts a pause the game set itself" {
+    var d = fresh();
+    defer d.deinit();
+    d.auto_pause_on_lost = true;
+    var g = FakeGame{};
+
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try d.manager.assign(0, 0);
+    d.pump(&g, 0.016);
+
+    g.paused = true; // pause menu
+    // A blip inside the debounce window: restored fires, lost never does.
+    Src.disconnect(0);
+    d.pump(&g, 0.016);
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_restored) != null);
+    try testing.expect(g.paused);
+
+    // A real loss while the menu is open, then the replug.
+    d.manager.config.debounce_lost_seconds = 0;
+    Src.disconnect(0);
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_lost) != null);
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try testing.expect(g.paused);
+}
+
+test "a disconnect is stamped with the frame that saw it, even after a hitch" {
+    var d = fresh();
+    defer d.deinit();
+    d.manager.config.debounce_lost_seconds = 0.2;
+    var g = FakeGame{};
+
+    Src.connect(0, "Pad", G1);
+    d.pump(&g, 0.016);
+    try d.manager.assign(0, 0);
+    d.pump(&g, 0.016);
+    g.clear();
+
+    // A 2-second hitch, and the disconnect is seen on the frame after it.
+    g.clock = 2.0;
+    Src.disconnect(0);
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_lost) == null);
+    g.clock = 2.1;
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_lost) == null);
+    g.clock = 2.25;
+    d.pump(&g, 0.016);
+    try testing.expect(g.last(.gamepad__player_controller_lost) != null);
+}
+
+test "a burst of hotplug edges reaches the game as manager events too" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+
+    // 64 edges in one pump (the most `max_drain_rounds` rounds take):
+    // 32 connects and 32 disconnects of pooled pads. Each one produces a
+    // manager event, 64 in all: more than the manager's 40-event buffer
+    // holds, so the driver must drain it between rounds.
+    for (0..32) |_| {
+        Src.connect(1, "P", null);
+        Src.disconnect(1);
+    }
+    d.pump(&g, 0.016);
+    try testing.expectEqual(@as(usize, 32), g.count(.gamepad__controller_available));
+    try testing.expectEqual(@as(usize, 32), g.count(.gamepad__controller_removed));
 }
 
 test "frameBegin takes over: the bridge stops pumping once it is seen" {
