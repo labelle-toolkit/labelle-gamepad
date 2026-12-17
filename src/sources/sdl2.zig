@@ -323,8 +323,14 @@ const Pad = struct {
     name_buf: [types.NAME_CAPACITY]u8 = undefined,
     name_len: usize = 0,
     guid: ?[16]u8 = null,
-    /// Read A/B and X/Y swapped: SDL reports this pad by label (#27).
-    swap_face: bool = false,
+    /// The face swap SDL's label mode applies to this pad (#27), on or off.
+    label_swap: FaceSwap = .none,
+    /// The label swap follows the hint live: the Switch HIDAPI driver
+    /// re-reads it through a hint callback. A database mapping is chosen
+    /// once, when SDL loads it.
+    label_live: bool = false,
+    /// The face swap in effect: SDL reports this pad by label.
+    face: FaceSwap = .none,
     prev_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     cur_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     axes: [AXIS_COUNT]f32 = @splat(0),
@@ -408,8 +414,10 @@ fn rawinputOff(target_os: std.Target.Os.Tag, video_running: bool) bool {
     return target_os == .windows and !video_running;
 }
 
-/// SDL reports this controller's face buttons by their printed labels
-/// (#27). That happens for Nintendo pads when
+const LabelSwap = struct { swap: FaceSwap = .none, live: bool = false };
+
+/// Whether, and how, SDL reports this controller's face buttons by their
+/// printed labels (#27). That happens for Nintendo pads when
 /// `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` is on, which is SDL's default: it
 /// stays on when a host app started the joystick subsystem before us
 /// without setting it. The hint is read, never changed: it is process-wide
@@ -418,31 +426,51 @@ fn rawinputOff(target_os: std.Target.Os.Tag, video_running: bool) bool {
 /// The hint alone is not enough: SDL applies it only through its own
 /// mappings, and a host may install another one (`SDL_GAMECONTROLLERCONFIG`,
 /// `SDL_GameControllerAddMapping`). So the active mapping must be one that
-/// applies labels too (`mappingAppliesLabels`); swapping a positional host
-/// mapping would swap its buttons twice.
-fn reportsByLabel(sdl: Api, c: *Controller, guid: [16]u8) bool {
-    const get_type = sdl.SDL_GameControllerGetType orelse return false;
-    if (!isNintendoType(get_type(c))) return false;
-    if (!labelHintOn(sdl.SDL_GetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"))) return false;
-    const raw = sdl.SDL_GameControllerMapping(c) orelse return false;
+/// applies labels too (`standardFaces`); swapping a positional host
+/// mapping would swap its buttons twice. `live`: the swap follows the hint
+/// from frame to frame (`currentSwap`).
+fn labelSwap(sdl: Api, c: *Controller, guid: [16]u8) LabelSwap {
+    const get_type = sdl.SDL_GameControllerGetType orelse return .{};
+    if (!isNintendoType(get_type(c))) return .{};
+    const raw = sdl.SDL_GameControllerMapping(c) orelse return .{};
     defer sdl.SDL_free(raw);
+    const config = std.mem.span(raw);
+    // A database label variant is active only because the hint was on when
+    // SDL loaded it; it stays in force whatever the hint says later.
+    if (std.mem.indexOf(u8, config, "hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS") != null)
+        return .{ .swap = .nintendo };
     // `SDL_IsJoystickHIDAPI`: byte 14 of a HIDAPI device's GUID is 'h'.
-    return mappingAppliesLabels(std.mem.span(raw), guid[14] == 'h');
+    if (guid[14] != 'h' or !standardFaces(config)) return .{};
+    return .{ .swap = if (isGameCubeFormFactor(guid)) .gamecube else .nintendo, .live = true };
 }
 
-/// Whether SDL's label mode reaches the face buttons under `config` (the
-/// `SDL_GameControllerMapping` string), with the labels hint on:
+/// The face swap in effect on `p` now.
+fn currentSwap(sdl: Api, p: *const Pad) FaceSwap {
+    if (!p.label_live) return p.label_swap;
+    return if (labelHintOn(sdl.SDL_GetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"))) p.label_swap else .none;
+}
+
+/// `IsGameCubeFormFactor` in SDL's `SDL_hidapi_switch.c`: pads shaped like a
+/// GameCube controller, whose label mode swaps only B and X. Vendor and
+/// product are the GUID's 16-bit words 2 and 4, little-endian.
+fn isGameCubeFormFactor(guid: [16]u8) bool {
+    const vendor = std.mem.readInt(u16, guid[4..6], .little);
+    const product = std.mem.readInt(u16, guid[8..10], .little);
+    return (vendor == 0x0e6f and product == 0x0185) or // PDP Wired Fight Pad Pro
+        (vendor == 0x20d6 and product == 0xa711); // PowerA Core (Plus) Wired
+}
+
+/// SDL's label mode reaches a pad's face buttons in two ways (`labelSwap`):
 /// - SDL's controller database gives Nintendo pads a label and a positional
 ///   variant, told apart by a `hint:` field; the label variant carries
 ///   `hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS`. Any other mapping on a
 ///   non-HIDAPI pad, a host's included, is taken as written.
 /// - The Switch HIDAPI driver swaps the joystick buttons themselves, under
-///   any mapping. SDL's own mapping for it has the standard face layout
-///   (`a:b0,b:b1,x:b2,y:b3`); a host mapping with another face layout has
-///   already chosen where each button goes, so it is left alone.
-fn mappingAppliesLabels(config: []const u8, hidapi_pad: bool) bool {
-    if (std.mem.indexOf(u8, config, "hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS") != null) return true;
-    if (!hidapi_pad) return false;
+///   any mapping, following the hint live. SDL's own mapping for it has the
+///   standard face layout (`a:b0,b:b1,x:b2,y:b3`); a host mapping with
+///   another face layout has already chosen where each button goes, so it
+///   is left alone.
+fn standardFaces(config: []const u8) bool {
     var seen: u4 = 0;
     var fields = std.mem.splitScalar(u8, config, ',');
     while (fields.next()) |field| {
@@ -453,11 +481,13 @@ fn mappingAppliesLabels(config: []const u8, hidapi_pad: bool) bool {
     return seen == 0b1111;
 }
 
-/// `SDL_GetStringBoolean(hint, SDL_TRUE)`: unset means on; "0" or "false"
-/// (any case) mean off; anything else means on.
+/// `SDL_GetStringBoolean(hint, SDL_TRUE)`: unset or empty means on; a
+/// value starting with '0' ("0", "00", "0false") or "false" (any case)
+/// means off; anything else means on.
 fn labelHintOn(hint: ?[*:0]const u8) bool {
     const v = std.mem.span(hint orelse return true);
-    return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
+    if (v.len == 0) return true;
+    return !(v[0] == '0' or std.ascii.eqlIgnoreCase(v, "false"));
 }
 
 fn isNintendoType(t: c_int) bool {
@@ -475,15 +505,28 @@ fn isNintendoType(t: c_int) bool {
 /// names: its A is on the right, B at the bottom, X on top, Y on the left.
 /// The inverse of `RemapButton` in SDL's `SDL_hidapi_switch.c` (it is its
 /// own inverse).
-fn positionalFace(sdl: c_int) c_int {
-    return switch (sdl) {
-        SDL_CONTROLLER_BUTTON_A => SDL_CONTROLLER_BUTTON_B,
-        SDL_CONTROLLER_BUTTON_B => SDL_CONTROLLER_BUTTON_A,
-        SDL_CONTROLLER_BUTTON_X => SDL_CONTROLLER_BUTTON_Y,
-        SDL_CONTROLLER_BUTTON_Y => SDL_CONTROLLER_BUTTON_X,
-        else => sdl,
+fn positionalFace(swap: FaceSwap, sdl: c_int) c_int {
+    return switch (swap) {
+        .none => sdl,
+        .nintendo => switch (sdl) {
+            SDL_CONTROLLER_BUTTON_A => SDL_CONTROLLER_BUTTON_B,
+            SDL_CONTROLLER_BUTTON_B => SDL_CONTROLLER_BUTTON_A,
+            SDL_CONTROLLER_BUTTON_X => SDL_CONTROLLER_BUTTON_Y,
+            SDL_CONTROLLER_BUTTON_Y => SDL_CONTROLLER_BUTTON_X,
+            else => sdl,
+        },
+        // A GameCube-shaped pad: the big A stays; B and X trade places.
+        .gamecube => switch (sdl) {
+            SDL_CONTROLLER_BUTTON_B => SDL_CONTROLLER_BUTTON_X,
+            SDL_CONTROLLER_BUTTON_X => SDL_CONTROLLER_BUTTON_B,
+            else => sdl,
+        },
     };
 }
+
+/// How the face buttons SDL reports differ from their positions (#27):
+/// the inverse of the swap SDL's label mode applies.
+const FaceSwap = enum { none, nintendo, gamecube };
 
 fn slotForInstance(id: i32) ?usize {
     for (pads, 0..) |p, i| {
@@ -544,7 +587,9 @@ fn refresh() void {
         @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
         const g = sdl.SDL_JoystickGetDeviceGUID(i).data;
         p.guid = if (std.mem.allEqual(u8, &g, 0)) null else g;
-        p.swap_face = reportsByLabel(sdl, c, g);
+        const ls = labelSwap(sdl, c, g);
+        p.label_swap = ls.swap;
+        p.label_live = ls.live;
         p.toggled();
     }
 }
@@ -622,8 +667,10 @@ pub fn update() void {
         if (!live(p)) continue;
         const sdl = sdl_api.?;
         const c = p.controller.?;
+        // Re-read every frame: the hint may change while the pad is open.
+        p.face = currentSwap(sdl, p);
         for (button_map) |m| {
-            const code = if (p.swap_face) positionalFace(m.sdl) else m.sdl;
+            const code = positionalFace(p.face, m.sdl);
             if (sdl.SDL_GameControllerGetButton(c, code) != 0) p.cur_buttons[mapping.buttonCode(m.button)] = true;
         }
         for (axis_map) |m| {
@@ -679,8 +726,10 @@ const Fake = struct {
         is_gc: bool = true,
         label: [:0]const u8 = "Fake Pad",
         controller_type: c_int = 0,
-        /// SDL's controller-database label variant by default.
-        mapping: [:0]const u8 = "030000007e0500000920000000007701,Fake Pad,a:b1,b:b0,x:b3,y:b2,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,",
+        /// Null: SDL's controller-database entry, whose label or positional
+        /// variant is picked by the hint when the pad opens, as SDL picks it
+        /// when it loads the database.
+        mapping: ?[:0]const u8 = null,
         guid: [16]u8 = @splat(0),
         buttons: [15]u8 = @splat(0),
         axes: [6]i16 = @splat(0),
@@ -751,7 +800,7 @@ const Fake = struct {
     }
     var mapping_frees: u32 = 0;
     fn getMapping(c: *Controller) callconv(.c) ?[*:0]u8 {
-        return @constCast(dev(c).mapping.ptr);
+        return @constCast(dev(c).mapping.?.ptr);
     }
     fn sdlFree(_: ?*anyopaque) callconv(.c) void {
         mapping_frees += 1;
@@ -781,7 +830,12 @@ const Fake = struct {
     }
     fn open(i: c_int) callconv(.c) ?*Controller {
         open_count += 1;
-        return @ptrCast(byIndex(i) orelse return null);
+        const d = byIndex(i) orelse return null;
+        if (d.mapping == null) d.mapping = if (labelHintOn(getHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS")))
+            "030000007e0500000920000000007701,Fake Pad,a:b1,b:b0,x:b3,y:b2,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,"
+        else
+            "030000007e0500000920000000007701,Fake Pad,a:b0,b:b1,x:b2,y:b3,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,";
+        return @ptrCast(d);
     }
     fn close(_: *Controller) callconv(.c) void {
         open_count -= 1;
@@ -1138,6 +1192,10 @@ test "sdl2: the labels hint reads like SDL_GetStringBoolean, defaulting to on (#
     try testing.expect(!labelHintOn("0"));
     try testing.expect(!labelHintOn("false"));
     try testing.expect(!labelHintOn("FALSE"));
+    // SDL looks at the first byte only: anything starting with '0' is off.
+    try testing.expect(!labelHintOn("00"));
+    try testing.expect(!labelHintOn("0false"));
+    try testing.expect(labelHintOn(""));
 }
 
 test "sdl2: a host that started SDL in label mode gets positional Nintendo face buttons (#27)" {
@@ -1234,13 +1292,66 @@ test "sdl2: a host's own Nintendo mapping is taken as written, under label mode 
     try testing.expectEqual(@as(u32, 3), Fake.mapping_frees);
 }
 
-test "sdl2: mappingAppliesLabels (#27)" {
-    try testing.expect(mappingAppliesLabels("g,n,a:b1,b:b0,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,", false));
-    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,", false));
-    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,x:b2,y:b3,", false));
-    try testing.expect(mappingAppliesLabels("g,n,a:b0,b:b1,x:b2,y:b3,", true));
-    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,x:b3,y:b2,", true));
-    try testing.expect(!mappingAppliesLabels("g,n,a:b10,b:b1,x:b2,y:b3,", true));
+test "sdl2: standardFaces (#27)" {
+    try testing.expect(standardFaces("g,n,a:b0,b:b1,x:b2,y:b3,"));
+    try testing.expect(standardFaces("g,n,x:b2,back:b4,a:b0,y:b3,b:b1"));
+    try testing.expect(!standardFaces("g,n,a:b0,b:b1,x:b3,y:b2,"));
+    try testing.expect(!standardFaces("g,n,a:b10,b:b1,x:b2,y:b3,"));
+    try testing.expect(!standardFaces("g,n,a:b0,b:b1,x:b2,"));
+}
+
+/// A HIDAPI GUID (byte 14 'h') for `vendor`:`product`.
+fn hidapiGuid(vendor: u16, product: u16) [16]u8 {
+    var g: [16]u8 = @splat(0);
+    std.mem.writeInt(u16, g[4..6], vendor, .little);
+    std.mem.writeInt(u16, g[8..10], product, .little);
+    g[14] = 'h';
+    return g;
+}
+
+test "sdl2: a GameCube-shaped HIDAPI pad has only B and X swapped back (#27)" {
+    try testing.expect(isGameCubeFormFactor(hidapiGuid(0x0e6f, 0x0185)));
+    try testing.expect(isGameCubeFormFactor(hidapiGuid(0x20d6, 0xa711)));
+    try testing.expect(!isGameCubeFormFactor(hidapiGuid(0x057e, 0x2009)));
+
+    Fake.installSetup(.{ .host_joystick = true });
+    defer deinit();
+    const pdp = Fake.plug("PDP Wired Fight Pad Pro");
+    pdp.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    pdp.guid = hidapiGuid(0x0e6f, 0x0185);
+    pdp.mapping = "0300000000000000000000000000680,*,a:b0,b:b1,x:b2,y:b3,";
+    _ = drain();
+    // The big central A is reported as A and is the bottom position.
+    try testing.expectEqual(Button.right_face_down, faceFor(pdp, SDL_CONTROLLER_BUTTON_A).?);
+    // SDL's label mode moved B and X: read back by position.
+    try testing.expectEqual(Button.right_face_left, faceFor(pdp, SDL_CONTROLLER_BUTTON_B).?);
+    try testing.expectEqual(Button.right_face_right, faceFor(pdp, SDL_CONTROLLER_BUTTON_X).?);
+    try testing.expectEqual(Button.right_face_up, faceFor(pdp, SDL_CONTROLLER_BUTTON_Y).?);
+}
+
+test "sdl2: a HIDAPI pad follows a hint change while open; a database mapping keeps its variant (#27)" {
+    Fake.installSetup(.{ .host_joystick = true });
+    defer deinit();
+    const hid = Fake.plug("Nintendo Switch Pro Controller");
+    hid.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    hid.guid = hidapiGuid(0x057e, 0x2009);
+    hid.mapping = "0300000000000000000000000000680,*,a:b0,b:b1,x:b2,y:b3,";
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(hid, SDL_CONTROLLER_BUTTON_B).?);
+    // The host turns labels off: SDL's driver reports positions at once.
+    Fake.host_labels = "0";
+    try testing.expectEqual(Button.right_face_down, faceFor(hid, SDL_CONTROLLER_BUTTON_A).?);
+    Fake.host_labels = null;
+    try testing.expectEqual(Button.right_face_down, faceFor(hid, SDL_CONTROLLER_BUTTON_B).?);
+    hid.present = false;
+    _ = drain();
+
+    // A database label variant stays in force after the hint changes.
+    const db = Fake.plug("Nintendo Switch Pro Controller");
+    db.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    _ = drain();
+    Fake.host_labels = "0";
+    try testing.expectEqual(Button.right_face_down, faceFor(db, SDL_CONTROLLER_BUTTON_B).?);
 }
 
 test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
