@@ -380,7 +380,12 @@ pub fn deviceRemoved(device_id: i32) void {
 /// has no build dependency on core elsewhere. In a game the assembler injects
 /// the game's own core under `labelle-core`; standalone, build.zig wires the
 /// pinned v3.1.0.
-const core_android = if (is_android) blk: {
+///
+/// Public for `root.android_core`, which games check against their own
+/// `core.android` at compile time (#22). An empty struct when this file is
+/// compiled for another OS (its tests); it is only the active source on
+/// Android.
+pub const core_android = if (is_android) blk: {
     const core = @import("labelle-core");
     if (!@hasDecl(core, "android"))
         @compileError("labelle-gamepad: the Android source needs labelle-core >= 3.1.0 (`core.android`)");
@@ -847,6 +852,17 @@ test "android: a missing activity warns once, after ACTIVITY_WARN_AFTER_CALLS ca
     // deinit starts the count over.
     deinit();
     try testing.expect(!activityMissing());
+}
+
+test "android: core_android is labelle-core's android seam on Android, empty elsewhere (#22)" {
+    // A game compares this against its own `@import("labelle-core").android`;
+    // here the plugin's import is the one build.zig wired.
+    if (comptime is_android) {
+        try testing.expect(core_android == @import("labelle-core").android);
+    } else {
+        try testing.expect(!@hasDecl(core_android, "AInputEvent"));
+        try testing.expect(!@hasDecl(core_android, "nativeActivity"));
+    }
 }
 
 test "android: a refused device is warned about once per id, again after it is removed (#24)" {

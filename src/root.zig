@@ -52,6 +52,22 @@ pub const ActiveSource = source.Active;
 /// `ActiveSource.name`: `"none"` for the null source.
 pub const source_name: []const u8 = ActiveSource.name;
 
+/// The `core.android` the Android source listens on, or null when the active
+/// source is not the Android one (any other OS, or Android with
+/// `.source = .none`). A game checks at compile time that it is its own
+/// labelle-core's seam (#22):
+///
+///     const gamepad = @import("gamepad");
+///     comptime {
+///         if (gamepad.android_core) |c| if (c != @import("labelle-core").android)
+///             @compileError("labelle-gamepad is not on the game's labelle-core");
+///     }
+///
+/// A different `core.android` (the plugin's own copy) compiles fine but never
+/// receives an input event, so this is the only check that catches it before
+/// the game runs.
+pub const android_core: ?type = if (@hasDecl(ActiveSource, "core_android")) ActiveSource.core_android else null;
+
 /// Player slots in the ControllerManager (`.max_players`, default 8).
 pub const max_players: usize = blk: {
     const n: i64 = if (@hasDecl(params, "max_players")) params.max_players else 8;
@@ -297,4 +313,14 @@ test {
     _ = controller_manager;
     _ = source;
     _ = driver;
+}
+
+test "android_core is null unless the Android source is active (#22)" {
+    const builtin = @import("builtin");
+    const on_android = builtin.os.tag == .linux and (builtin.abi == .android or builtin.abi == .androideabi);
+    if (comptime on_android and @hasDecl(ActiveSource, "core_android")) {
+        try std.testing.expect(android_core.? == @import("labelle-core").android);
+    } else {
+        try std.testing.expect(android_core == null);
+    }
 }
