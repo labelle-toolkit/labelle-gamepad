@@ -231,7 +231,16 @@ const Pad = struct {
 var pads: [MAX_PADS]Pad = @splat(.{});
 var lock: state.SpinLock = .{};
 var initialized: bool = false;
+/// The JNI glue's discovery is ready (`labelle_gamepad_android_init`
+/// returned 1): polling and the listener can run.
 var jni_started: bool = false;
+/// Setup was attempted at least once, so `deinit` must shut the glue down
+/// even when it never became ready (a partial setup holds global refs).
+var jni_attempted: bool = false;
+/// `pollEvents` calls left before the next setup retry (#29).
+var setup_countdown: u32 = 0;
+/// The one-time "setup failed, retrying" warning was logged.
+var setup_failure_warned: bool = false;
 var poll_countdown: u32 = 0;
 /// `pollEvents` calls that found no activity yet, up to the warning (#22).
 var activity_missing_calls: u32 = 0;
@@ -404,7 +413,7 @@ const ndk = if (is_android) struct {
     extern fn AMotionEvent_getHistoricalAxisValue(event: *AInputEvent, axis: i32, pointer_index: usize, history_index: usize) f32;
 
     // android_gamepad_jni.c
-    extern fn labelle_gamepad_android_init(activity: ?*const anyopaque) void;
+    extern fn labelle_gamepad_android_init(activity: ?*const anyopaque) c_int;
     extern fn labelle_gamepad_android_poll() c_int;
     extern fn labelle_gamepad_android_listener_active() c_int;
     extern fn labelle_gamepad_android_shutdown() void;
@@ -485,9 +494,13 @@ fn applyMotionSamples(device_id: i32, history: usize, reader: anytype) void {
 }
 
 /// Start the JNI glue once the activity exists. Cheap when already started.
+/// A setup that fails (no attached thread, no `InputDevice`, no
+/// `InputManager`) is retried every `POLL_EVERY_N_CALLS` calls instead of
+/// leaving discovery off for the session (#29).
 fn startJni() void {
     if (comptime is_android) {
         if (jni_started) return;
+        if (!setupDue()) return;
         const activity = core_android.nativeActivity() orelse {
             // bgfx sets the activity on the game's labelle-core. Still none
             // long after startup means this plugin was built against its
@@ -500,10 +513,36 @@ fn startJni() void {
             );
             return;
         };
-        jni_started = true;
-        poll_countdown = POLL_EVERY_N_CALLS;
-        ndk.labelle_gamepad_android_init(activity);
+        jni_attempted = true;
+        if (ndk.labelle_gamepad_android_init(activity) != 0) {
+            jni_started = true;
+            poll_countdown = POLL_EVERY_N_CALLS;
+            return;
+        }
+        if (setupFailed()) std.log.scoped(.gamepad).warn(
+            "android: controller discovery could not be set up (JNI attach, InputDevice or InputManager failed); retrying every {d} frames",
+            .{POLL_EVERY_N_CALLS},
+        );
     }
+}
+
+/// One `startJni` call's retry gate: true when a setup attempt may run now.
+/// The first attempt is immediate; after a failure, `setupFailed` makes the
+/// next `POLL_EVERY_N_CALLS` calls skip it.
+fn setupDue() bool {
+    if (setup_countdown > 0) {
+        setup_countdown -= 1;
+        return false;
+    }
+    return true;
+}
+
+/// Record a failed setup attempt. True the first time, for the warning.
+fn setupFailed() bool {
+    setup_countdown = POLL_EVERY_N_CALLS;
+    if (setup_failure_warned) return false;
+    setup_failure_warned = true;
+    return true;
 }
 
 /// Re-enumerate every `POLL_EVERY_N_CALLS` calls when `pollDue` says so.
@@ -555,9 +594,12 @@ pub fn init() void {
 pub fn deinit() void {
     if (comptime is_android) {
         if (initialized) core_android.removeInputEventListener(&onInputEvent);
-        if (jni_started) ndk.labelle_gamepad_android_shutdown();
+        if (jni_attempted) ndk.labelle_gamepad_android_shutdown();
     }
     jni_started = false;
+    jni_attempted = false;
+    setup_countdown = 0;
+    setup_failure_warned = false;
     initialized = false;
     poll_countdown = 0;
     activity_missing_calls = 0;
@@ -1168,6 +1210,38 @@ test "android: with the Java listener, a refused device makes the glue re-enumer
     // That retry finds a free record; with nothing refused, polling stops.
     try testing.expect(deviceAdded(900, PAD_SOURCES, "Ninth", "d900"));
     for (0..2 * POLL_EVERY_N_CALLS) |_| try testing.expect(!pollDue(true));
+}
+
+test "android: a failed JNI setup is retried every POLL_EVERY_N_CALLS calls (#29)" {
+    deinit();
+    defer deinit();
+    // The first attempt runs at once.
+    try testing.expect(setupDue());
+    // It failed: warn once, then skip the next POLL_EVERY_N_CALLS calls.
+    try testing.expect(setupFailed());
+    for (0..POLL_EVERY_N_CALLS) |_| try testing.expect(!setupDue());
+    try testing.expect(setupDue());
+    // Failing again retries on the same cadence, without a second warning.
+    try testing.expect(!setupFailed());
+    var attempts: usize = 0;
+    for (0..3 * (POLL_EVERY_N_CALLS + 1)) |_| {
+        if (setupDue()) {
+            attempts += 1;
+            _ = setupFailed();
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), attempts);
+}
+
+test "android: deinit clears the setup retry state (#29)" {
+    deinit();
+    _ = setupFailed();
+    jni_attempted = true;
+    deinit();
+    try testing.expect(setupDue());
+    try testing.expect(!jni_attempted);
+    try testing.expect(setupFailed()); // warns again in a new session
+    deinit();
 }
 
 test "android: without the Java listener, re-enumerate every POLL_EVERY_N_CALLS calls" {

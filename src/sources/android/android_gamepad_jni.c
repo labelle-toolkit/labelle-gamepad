@@ -425,40 +425,78 @@ static void lbl_clear_exception(JNIEnv *env) {
 }
 
 // Cache the InputDevice static/instance methods used by probe_and_emit_add.
+//
+// Safe to run again after a partial failure (#29): a class already cached is
+// reused, never re-referenced, so a retry neither leaks nor overwrites a
+// global ref. The method ids are looked up again; they are plain values.
+static int input_device_methods_ready(void) {
+    return g_input_device_cls && g_mid_get_device && g_mid_get_name &&
+           g_mid_get_descriptor && g_mid_get_sources;
+}
+
 static void cache_input_device_methods(JNIEnv *env) {
-    jclass local = (*env)->FindClass(env, "android/view/InputDevice");
-    if (local == NULL) {
-        (*env)->ExceptionClear(env);
+    if (input_device_methods_ready()) {
         return;
     }
-    g_input_device_cls = (jclass)(*env)->NewGlobalRef(env, local);
-    (*env)->DeleteLocalRef(env, local);
-    if (g_input_device_cls == NULL) {
-        if ((*env)->ExceptionCheck(env)) {
+    // Only this (setup) thread writes the class and the ids, so reading them
+    // here without the lock is safe. The listener callbacks read them under
+    // `g_known_lock`, and on a retry they may already be live (#29): look
+    // everything up into locals and publish the class and the four ids
+    // together, under the lock, so a callback never sees a half-updated set.
+    jclass cls = g_input_device_cls;
+    int fresh_cls = 0;
+    if (cls == NULL) {
+        jclass local = (*env)->FindClass(env, "android/view/InputDevice");
+        if (local == NULL) {
             (*env)->ExceptionClear(env);
+            return;
         }
-        return;
+        cls = (jclass)(*env)->NewGlobalRef(env, local);
+        (*env)->DeleteLocalRef(env, local);
+        if (cls == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            return;
+        }
+        fresh_cls = 1;
     }
     // A failed GetStaticMethodID/GetMethodID throws NoSuchMethodError; clear
     // it after EACH lookup, since no JNI call may run with one pending. A
     // failed lookup leaves its id NULL, and probe_and_emit_add refuses to run
     // with any NULL id.
-    g_mid_get_device = (*env)->GetStaticMethodID(
-        env, g_input_device_cls, "getDevice", "(I)Landroid/view/InputDevice;");
+    jmethodID get_device = (*env)->GetStaticMethodID(
+        env, cls, "getDevice", "(I)Landroid/view/InputDevice;");
     lbl_clear_exception(env);
-    g_mid_get_name = (*env)->GetMethodID(
-        env, g_input_device_cls, "getName", "()Ljava/lang/String;");
+    jmethodID get_name = (*env)->GetMethodID(
+        env, cls, "getName", "()Ljava/lang/String;");
     lbl_clear_exception(env);
-    g_mid_get_descriptor = (*env)->GetMethodID(
-        env, g_input_device_cls, "getDescriptor", "()Ljava/lang/String;");
+    jmethodID get_descriptor = (*env)->GetMethodID(
+        env, cls, "getDescriptor", "()Ljava/lang/String;");
     lbl_clear_exception(env);
-    g_mid_get_sources = (*env)->GetMethodID(
-        env, g_input_device_cls, "getSources", "()I");
+    jmethodID get_sources = (*env)->GetMethodID(
+        env, cls, "getSources", "()I");
     lbl_clear_exception(env);
+
+    // Published under the lock the callbacks read them under, and shutdown
+    // frees the class under (see shutdown_with_env).
+    pthread_mutex_lock(&g_known_lock);
+    if (fresh_cls) {
+        g_input_device_cls = cls;
+    }
+    g_mid_get_device = get_device;
+    g_mid_get_name = get_name;
+    g_mid_get_descriptor = get_descriptor;
+    g_mid_get_sources = get_sources;
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 // Acquire the InputManager via Context.getSystemService(Context.INPUT_SERVICE).
+// A no-op once acquired, so a retry (#29) never takes a second global ref.
 static void acquire_input_manager(JNIEnv *env, jobject activity) {
+    if (g_input_manager != NULL) {
+        return;
+    }
     jclass ctx_cls = (*env)->GetObjectClass(env, activity);
     if (ctx_cls == NULL) {
         if ((*env)->ExceptionCheck(env)) {
@@ -599,9 +637,17 @@ static jclass load_app_class(JNIEnv *env, jobject activity, const char *name) {
 // g_listener_active on success. The class is resolved through the activity's
 // class loader (#21); FindClass is only a fallback, for a thread that happens
 // to carry the app loader already.
+//
+// Runs its registration at most once per session: once the listener object
+// exists (registered or not), a setup retry (#29) leaves it alone, so it
+// never leaks a second global ref or registers twice. An absent shim leaves
+// nothing behind, and a retry simply looks again.
 static void register_listener(JNIEnv *env, jobject activity) {
     if (g_input_manager == NULL) {
         return; // nothing to register with; polling has nothing to read either
+    }
+    if (g_listener != NULL) {
+        return;
     }
     jclass listener_cls = load_app_class(
         env, activity, "com.labelle.gamepad.LabelleInputDeviceListener");
@@ -675,9 +721,14 @@ static void register_listener(JNIEnv *env, jobject activity) {
     (*env)->DeleteLocalRef(env, listener_cls);
 }
 
-void labelle_gamepad_android_init(const void *activity_ptr) {
+// Returns 1 when discovery is ready: this thread is attached, the
+// InputDevice methods are cached and an InputManager was acquired. The Java
+// shim is optional (an absent one leaves polling as the live path, which is
+// still ready). Returns 0 otherwise; the caller retries later (#29), and a
+// retry keeps what an earlier attempt set up.
+int labelle_gamepad_android_init(const void *activity_ptr) {
     if (activity_ptr == NULL) {
-        return;
+        return 0;
     }
     const ANativeActivity *activity = (const ANativeActivity *)activity_ptr;
     g_vm = activity->vm;
@@ -688,7 +739,7 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
     // be used from the game thread.
     JNIEnv *env = lbl_get_env();
     if (env == NULL) {
-        return;
+        return 0;
     }
 
     cache_input_device_methods(env);
@@ -701,6 +752,7 @@ void labelle_gamepad_android_init(const void *activity_ptr) {
     // registration would otherwise be reported by neither path.
     register_listener(env, activity->clazz);
     enumerate_existing(env);
+    return input_device_methods_ready() && g_input_manager != NULL;
 }
 
 // Polling re-enumeration fallback (#258). Re-reads getInputDeviceIds() and
@@ -876,7 +928,7 @@ static void shutdown_with_env(JNIEnv *env) {
 
 // Non-Android targets: provide the entry points as no-ops so the symbols
 // resolve if (improbably) referenced, and the TU is never empty.
-void labelle_gamepad_android_init(const void *activity_ptr) { (void)activity_ptr; }
+int labelle_gamepad_android_init(const void *activity_ptr) { (void)activity_ptr; return 0; }
 int labelle_gamepad_android_poll(void) { return 0; }
 int labelle_gamepad_android_listener_active(void) { return 0; }
 void labelle_gamepad_android_shutdown(void) {}
