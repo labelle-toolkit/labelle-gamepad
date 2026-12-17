@@ -88,3 +88,102 @@ jobs:
         run: |
           sudo modprobe uinput
           sudo --preserve-env=PATH bash tools/run_detection_check.sh
+
+  # Android source at runtime (#20): build a real bgfx game that declares this
+  # plugin (tests/android_e2e), then run it on an emulator and feed it a
+  # uinput pad. Two jobs so each stays inside the 15-minute limit. Emulators
+  # only: no physical device is ever involved.
+  android-apk:
+    name: Android e2e APK (bgfx game with this plugin)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # `packages`: the action's default still names the retired `tools`.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install platform 34, build-tools and NDK r27c
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      # labelle-cli v6.1.0 ships no release binary: build the tag.
+      - uses: actions/checkout@v4
+        with:
+          repository: labelle-toolkit/labelle-cli
+          ref: v6.1.0
+          path: .test-cli
+          persist-credentials: false
+
+      - name: Build labelle-cli v6.1.0
+        run: zig build
+        working-directory: .test-cli
+
+      - name: Build the e2e APK
+        run: python3 tests/android_e2e/run.py --cli .test-cli/zig-out/bin/labelle --out out --work "$RUNNER_TEMP"
+
+      # The emulator runs x86_64 natively; the pad runs as root next to it.
+      - name: Build the uinput pad
+        run: zig build-exe tools/android_uinput_pad.zig -target x86_64-linux-musl -O ReleaseSafe -femit-bin=out/android_uinput_pad
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e
+          path: out/
+
+  android-emulator:
+    name: Android e2e on an emulator (JNI, core.android listener, real link)
+    needs: android-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-e2e
+          path: out
+
+      # The emulator needs KVM; the runner's /dev/kvm is root-only by default.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Android 11+ x86_64 images translate ARM code, so the arm64-v8a APK
+      # (the only ABI labelle-android packages) runs. `google_apis` allows
+      # `adb root`, which /dev/uinput needs.
+      - name: Run on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash tests/android_e2e/emulator.sh out/gp20.apk out/android_uinput_pad logs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-e2e-logs
+          path: logs/
