@@ -151,10 +151,22 @@ pub const Api = struct {
     SDL_GameControllerGetAxis: *const fn (*Controller, c_int) callconv(.c) i16,
     SDL_GetHint: *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8,
     SDL_GameControllerMapping: *const fn (*Controller) callconv(.c) ?[*:0]u8,
+    SDL_GameControllerGetBindForButton: *const fn (*Controller, c_int) callconv(.c) ButtonBind,
     SDL_free: *const fn (?*anyopaque) callconv(.c) void,
     /// SDL 2.0.12+. Optional: an older SDL has no controller types and no
     /// label mode, so nothing needs swapping.
     SDL_GameControllerGetType: ?*const fn (*Controller) callconv(.c) c_int = null,
+};
+
+/// `SDL_GameControllerButtonBind`: what the active mapping binds a
+/// controller button to (a joystick button, axis or hat).
+pub const ButtonBind = extern struct {
+    bind_type: c_int = 0,
+    value: [2]c_int = .{ 0, 0 },
+
+    fn eql(a: ButtonBind, b: ButtonBind) bool {
+        return a.bind_type == b.bind_type and a.value[0] == b.value[0] and a.value[1] == b.value[1];
+    }
 };
 
 pub const SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: c_int = 5;
@@ -331,6 +343,11 @@ const Pad = struct {
     label_live: bool = false,
     /// The face swap in effect: SDL reports this pad by label.
     face: FaceSwap = .none,
+    /// What the mapping bound A, B, X and Y to when `label_swap` was worked
+    /// out. A host can install another mapping while the pad is open
+    /// (`SDL_GameControllerAddMapping` re-applies it to open controllers);
+    /// when these change, `label_swap` is worked out again.
+    face_binds: [4]ButtonBind = @splat(.{}),
     prev_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     cur_buttons: [MAX_CANONICAL_BUTTON + 1]bool = @splat(false),
     axes: [AXIS_COUNT]f32 = @splat(0),
@@ -442,6 +459,27 @@ fn labelSwap(sdl: Api, c: *Controller, guid: [16]u8) LabelSwap {
     // `SDL_IsJoystickHIDAPI`: byte 14 of a HIDAPI device's GUID is 'h'.
     if (guid[14] != 'h' or !standardFaces(config)) return .{};
     return .{ .swap = if (isGameCubeFormFactor(guid)) .gamecube else .nintendo, .live = true };
+}
+
+fn sameBinds(a: [4]ButtonBind, b: [4]ButtonBind) bool {
+    for (a, b) |x, y| if (!x.eql(y)) return false;
+    return true;
+}
+
+fn faceBinds(sdl: Api, c: *Controller) [4]ButtonBind {
+    var out: [4]ButtonBind = undefined;
+    for (&out, [_]c_int{ SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y }) |*o, b|
+        o.* = sdl.SDL_GameControllerGetBindForButton(c, b);
+    return out;
+}
+
+/// Work out `p`'s label swap from its active mapping, and remember the face
+/// bindings it was worked out from.
+fn resolveLabelSwap(sdl: Api, p: *Pad, c: *Controller) void {
+    const ls = labelSwap(sdl, c, p.guid orelse @splat(0));
+    p.label_swap = ls.swap;
+    p.label_live = ls.live;
+    p.face_binds = faceBinds(sdl, c);
 }
 
 /// The face swap in effect on `p` now.
@@ -587,9 +625,7 @@ fn refresh() void {
         @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
         const g = sdl.SDL_JoystickGetDeviceGUID(i).data;
         p.guid = if (std.mem.allEqual(u8, &g, 0)) null else g;
-        const ls = labelSwap(sdl, c, g);
-        p.label_swap = ls.swap;
-        p.label_live = ls.live;
+        resolveLabelSwap(sdl, p, c);
         p.toggled();
     }
 }
@@ -667,7 +703,10 @@ pub fn update() void {
         if (!live(p)) continue;
         const sdl = sdl_api.?;
         const c = p.controller.?;
-        // Re-read every frame: the hint may change while the pad is open.
+        // Re-read every frame: the mapping and the hint may change while the
+        // pad is open. Four by-value binding reads; the mapping string is
+        // only fetched again when a binding moved.
+        if (!sameBinds(faceBinds(sdl, c), p.face_binds)) resolveLabelSwap(sdl, p, c);
         p.face = currentSwap(sdl, p);
         for (button_map) |m| {
             const code = positionalFace(p.face, m.sdl);
@@ -805,6 +844,24 @@ const Fake = struct {
     fn sdlFree(_: ?*anyopaque) callconv(.c) void {
         mapping_frees += 1;
     }
+    /// The binding of a face button in the device's mapping string
+    /// (`a:b1` → joystick button 1).
+    fn getBind(c: *Controller, button: c_int) callconv(.c) ButtonBind {
+        const key: []const u8 = switch (button) {
+            SDL_CONTROLLER_BUTTON_A => "a:b",
+            SDL_CONTROLLER_BUTTON_B => "b:b",
+            SDL_CONTROLLER_BUTTON_X => "x:b",
+            SDL_CONTROLLER_BUTTON_Y => "y:b",
+            else => return .{},
+        };
+        var fields = std.mem.splitScalar(u8, dev(c).mapping orelse return .{}, ',');
+        while (fields.next()) |field| {
+            if (!std.mem.startsWith(u8, field, key)) continue;
+            const n = std.fmt.parseInt(c_int, field[key.len..], 10) catch continue;
+            return .{ .bind_type = 1, .value = .{ n, 0 } };
+        }
+        return .{};
+    }
     fn getType(c: *Controller) callconv(.c) c_int {
         return dev(c).controller_type;
     }
@@ -908,6 +965,7 @@ const Fake = struct {
             .SDL_GameControllerGetAxis = &getAxis,
             .SDL_GetHint = &getHint,
             .SDL_GameControllerMapping = &getMapping,
+            .SDL_GameControllerGetBindForButton = &getBind,
             .SDL_free = &sdlFree,
             .SDL_GameControllerGetType = if (with_get_type) &getType else null,
         };
@@ -1327,6 +1385,25 @@ test "sdl2: a GameCube-shaped HIDAPI pad has only B and X swapped back (#27)" {
     try testing.expectEqual(Button.right_face_left, faceFor(pdp, SDL_CONTROLLER_BUTTON_B).?);
     try testing.expectEqual(Button.right_face_right, faceFor(pdp, SDL_CONTROLLER_BUTTON_X).?);
     try testing.expectEqual(Button.right_face_up, faceFor(pdp, SDL_CONTROLLER_BUTTON_Y).?);
+}
+
+test "sdl2: a positional mapping the host installs while the pad is open is taken as written (#27)" {
+    Fake.installSetup(.{ .host_joystick = true });
+    defer deinit();
+    const pro = Fake.plug("Nintendo Switch Pro Controller");
+    pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    _ = drain();
+    // Opened on the database label variant: swapped back.
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_B).?);
+    const frees = Fake.mapping_frees;
+
+    // The host installs a positional mapping; SDL re-applies it to the
+    // open controller (`SDL_GameControllerAddMapping`).
+    pro.mapping = "030000007e0500000920000000007701,Pro,a:b0,b:b1,x:b2,y:b3,";
+    try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
+    try testing.expectEqual(Button.right_face_up, faceFor(pro, SDL_CONTROLLER_BUTTON_Y).?);
+    // The mapping string was fetched once for the change, not every frame.
+    try testing.expectEqual(frees + 1, Fake.mapping_frees);
 }
 
 test "sdl2: a HIDAPI pad follows a hint change while open; a database mapping keeps its variant (#27)" {
