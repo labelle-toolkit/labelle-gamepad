@@ -45,7 +45,10 @@
 //! * **Identity.** GameController gives no stable hardware id, so `guid` is
 //!   always null. The name is `vendorName`; `type_hint` comes from
 //!   `productCategory` (macOS 11+, iOS 14+) when present, else from
-//!   `vendorName`, through `mapping.typeHintFromName`.
+//!   `vendorName`, through `mapping.typeHintFromName`. GameController can
+//!   list a controller before it attaches the profile; its connect waits
+//!   for the profile (up to `PROFILE_WAIT_FRAMES`), so the event, and the
+//!   `ControllerManager` entry made from it, carry the real class.
 //!
 //! Everything runs on the caller's thread, and every Objective-C call is
 //! wrapped in an autorelease pool, so polling each frame does not leak. On
@@ -81,6 +84,14 @@ pub const MAX_PADS: u32 = 8;
 
 /// Controllers read from `+[GCController controllers]` per refresh.
 pub const LIST_CAPACITY: usize = 32;
+
+/// Frames a new controller with no profile yet waits before its connect is
+/// delivered (labelle-gamepad#23). GameController can list a controller
+/// before it attaches the profile; the connect event and `ControllerManager`
+/// take the class and type hint once, at the connect, so it is held back
+/// until a profile shows up. A device that never gets one still connects,
+/// as `.unknown`, once this many `update()` frames have passed.
+pub const PROFILE_WAIT_FRAMES: u8 = 10;
 
 const MAX_CANONICAL_BUTTON = mapping.MAX_CANONICAL_BUTTON;
 const AXIS_COUNT = mapping.AXIS_COUNT;
@@ -452,9 +463,14 @@ const Pad = struct {
     reported: bool = false,
     /// Live transitions not delivered yet: 0, 1 or 2 (a connect then a
     /// disconnect while `out` had no room). Always `reported` toggled
-    /// `pending` times equals `connected`. A slot is reused only once this
-    /// is 0, so it never goes past 2.
+    /// `pending` times equals `connected`, except while `waiting`. A slot is
+    /// reused only once this is 0, so it never goes past 2.
     pending: u8 = 0,
+    /// Connected with no profile yet: `update()` frames left before its
+    /// connect edge is queued anyway (`PROFILE_WAIT_FRAMES`). While nonzero,
+    /// the connect is held back from `pending`, so the event carries the
+    /// real class once the profile attaches.
+    waiting: u8 = 0,
     class: SourceClass = .unknown,
     type_hint: TypeHint = .unknown,
     name: [NAME_CAPACITY]u8 = @splat(0),
@@ -543,6 +559,11 @@ fn refresh(sample: bool) void {
             p.handle = 0;
             p.connected = false;
             p.raw = .{};
+            if (p.waiting > 0) {
+                // Its connect was never queued: nothing to report.
+                p.waiting = 0;
+                continue;
+            }
             bumpPending(p);
         }
     }
@@ -551,10 +572,22 @@ fn refresh(sample: bool) void {
     for (listed) |h| {
         if (slotOf(h)) |i| {
             prov.release(h); // already holds one
+            const p = &pads[i];
             // A profile can attach just after the controller is listed:
             // until one shows up, ask again on every refresh.
-            if (pads[i].class == .unknown) identify(prov, h, &pads[i]);
-            if (sample) prov.read(h, &pads[i].raw);
+            if (p.class == .unknown) identify(prov, h, p);
+            if (p.waiting > 0) {
+                // Queue the held-back connect once the profile is known, or
+                // as `.unknown` when the wait runs out (only `update()`
+                // counts frames).
+                if (p.class != .unknown) {
+                    p.waiting = 0;
+                } else if (sample) {
+                    p.waiting -= 1;
+                }
+                if (p.waiting == 0) bumpPending(p);
+            }
+            if (sample) prov.read(h, &p.raw);
             continue;
         }
         const i = freeSlot() orelse {
@@ -573,7 +606,11 @@ fn refresh(sample: bool) void {
         p.cur_buttons = @splat(false);
         p.axes = @splat(0);
         if (sample) prov.read(h, &p.raw);
-        bumpPending(p);
+        if (p.class == .unknown) {
+            p.waiting = PROFILE_WAIT_FRAMES;
+        } else {
+            bumpPending(p);
+        }
     }
 }
 
@@ -678,6 +715,7 @@ pub fn axisValue(slot: u32, axis: u32) f32 {
 // ── Tests (every host, against a fake Provider) ────────────────────────
 
 const testing = std.testing;
+const cm = @import("../controller_manager.zig");
 
 const Fake = struct {
     const N = 16;
@@ -889,6 +927,78 @@ test "apple_gc: a profile that attaches after the connect is picked up" {
     Fake.profile[0] = .micro;
     try testing.expectEqual(@as(usize, 1), describe(&descs));
     try testing.expectEqual(SourceClass.gamepad, descs[0].source_class);
+}
+
+test "apple_gc: a pad listed before its profile reaches ControllerManager with its real class (#23)" {
+    Fake.install();
+    defer deinit();
+    var manager = cm.ControllerManager(MAX_PADS, 4).init(.{});
+    var evs: [4]GamepadEvent = undefined;
+
+    Fake.present[0] = true;
+    Fake.profile[0] = .none;
+    Fake.names[0] = "Xbox Wireless Controller";
+
+    // Frames go by with no profile: the connect is held back, and the pad
+    // reads idle (the game does not know it yet).
+    for (0..3) |_| {
+        try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+        update();
+    }
+    try testing.expect(!isAvailable(0));
+
+    // The profile attaches: the next drain delivers the connect with it,
+    // and the manager keeps that identity.
+    Fake.profile[0] = .extended;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(SourceClass.gamepad, evs[0].source_class);
+    try testing.expectEqual(TypeHint.xbox, evs[0].type_hint);
+    manager.onConnected(evs[0]);
+    var infos: [4]cm.ControllerInfo = undefined;
+    try testing.expectEqual(@as(usize, 1), manager.availableControllers(&infos));
+    try testing.expectEqual(SourceClass.gamepad, infos[0].source_class);
+    try testing.expectEqual(TypeHint.xbox, infos[0].type_hint);
+    update();
+    try testing.expect(isAvailable(0));
+}
+
+test "apple_gc: a pad that never gets a profile still connects, as unknown, after the wait" {
+    Fake.install();
+    defer deinit();
+    var evs: [4]GamepadEvent = undefined;
+
+    Fake.present[0] = true;
+    Fake.profile[0] = .none;
+    for (0..PROFILE_WAIT_FRAMES) |_| {
+        try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+        update();
+    }
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqual(SourceClass.unknown, evs[0].source_class);
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+}
+
+test "apple_gc: a pad unplugged while it waits for a profile reports nothing" {
+    Fake.install();
+    defer deinit();
+    var evs: [4]GamepadEvent = undefined;
+
+    Fake.present[0] = true;
+    Fake.profile[0] = .none;
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+    update();
+    Fake.present[0] = false;
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+    for (0..PROFILE_WAIT_FRAMES + 1) |_| update();
+    try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
+    try testing.expect(Fake.balanced());
+
+    // The slot is free again: the next pad takes slot 0.
+    Fake.present[1] = true;
+    try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
+    try testing.expectEqual(@as(u32, 0), evs[0].slot);
 }
 
 test "apple_gc: several pads take the lowest free slots, freed after the disconnect is delivered" {
