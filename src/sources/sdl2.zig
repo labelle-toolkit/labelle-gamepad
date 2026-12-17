@@ -150,6 +150,8 @@ pub const Api = struct {
     SDL_GameControllerGetButton: *const fn (*Controller, c_int) callconv(.c) u8,
     SDL_GameControllerGetAxis: *const fn (*Controller, c_int) callconv(.c) i16,
     SDL_GetHint: *const fn ([*:0]const u8) callconv(.c) ?[*:0]const u8,
+    SDL_GameControllerMapping: *const fn (*Controller) callconv(.c) ?[*:0]u8,
+    SDL_free: *const fn (?*anyopaque) callconv(.c) void,
     /// SDL 2.0.12+. Optional: an older SDL has no controller types and no
     /// label mode, so nothing needs swapping.
     SDL_GameControllerGetType: ?*const fn (*Controller) callconv(.c) c_int = null,
@@ -410,13 +412,45 @@ fn rawinputOff(target_os: std.Target.Os.Tag, video_running: bool) bool {
 /// (#27). That happens for Nintendo pads when
 /// `SDL_GAMECONTROLLER_USE_BUTTON_LABELS` is on, which is SDL's default: it
 /// stays on when a host app started the joystick subsystem before us
-/// without setting it. Both of SDL's paths follow the hint: the Switch
-/// HIDAPI driver reads it live, and the controller database picks its
-/// label or positional mapping when SDL starts. The hint is read, never
-/// changed: it is process-wide and the host's.
-fn reportsByLabel(sdl: Api, c: *Controller) bool {
+/// without setting it. The hint is read, never changed: it is process-wide
+/// and the host's.
+///
+/// The hint alone is not enough: SDL applies it only through its own
+/// mappings, and a host may install another one (`SDL_GAMECONTROLLERCONFIG`,
+/// `SDL_GameControllerAddMapping`). So the active mapping must be one that
+/// applies labels too (`mappingAppliesLabels`); swapping a positional host
+/// mapping would swap its buttons twice.
+fn reportsByLabel(sdl: Api, c: *Controller, guid: [16]u8) bool {
     const get_type = sdl.SDL_GameControllerGetType orelse return false;
-    return isNintendoType(get_type(c)) and labelHintOn(sdl.SDL_GetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"));
+    if (!isNintendoType(get_type(c))) return false;
+    if (!labelHintOn(sdl.SDL_GetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"))) return false;
+    const raw = sdl.SDL_GameControllerMapping(c) orelse return false;
+    defer sdl.SDL_free(raw);
+    // `SDL_IsJoystickHIDAPI`: byte 14 of a HIDAPI device's GUID is 'h'.
+    return mappingAppliesLabels(std.mem.span(raw), guid[14] == 'h');
+}
+
+/// Whether SDL's label mode reaches the face buttons under `config` (the
+/// `SDL_GameControllerMapping` string), with the labels hint on:
+/// - SDL's controller database gives Nintendo pads a label and a positional
+///   variant, told apart by a `hint:` field; the label variant carries
+///   `hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS`. Any other mapping on a
+///   non-HIDAPI pad, a host's included, is taken as written.
+/// - The Switch HIDAPI driver swaps the joystick buttons themselves, under
+///   any mapping. SDL's own mapping for it has the standard face layout
+///   (`a:b0,b:b1,x:b2,y:b3`); a host mapping with another face layout has
+///   already chosen where each button goes, so it is left alone.
+fn mappingAppliesLabels(config: []const u8, hidapi_pad: bool) bool {
+    if (std.mem.indexOf(u8, config, "hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS") != null) return true;
+    if (!hidapi_pad) return false;
+    var seen: u4 = 0;
+    var fields = std.mem.splitScalar(u8, config, ',');
+    while (fields.next()) |field| {
+        for ([_][]const u8{ "a:b0", "b:b1", "x:b2", "y:b3" }, 0..) |face, k| {
+            if (std.mem.eql(u8, field, face)) seen |= @as(u4, 1) << @intCast(k);
+        }
+    }
+    return seen == 0b1111;
 }
 
 /// `SDL_GetStringBoolean(hint, SDL_TRUE)`: unset means on; "0" or "false"
@@ -510,7 +544,7 @@ fn refresh() void {
         @memcpy(p.name_buf[0..p.name_len], label[0..p.name_len]);
         const g = sdl.SDL_JoystickGetDeviceGUID(i).data;
         p.guid = if (std.mem.allEqual(u8, &g, 0)) null else g;
-        p.swap_face = reportsByLabel(sdl, c);
+        p.swap_face = reportsByLabel(sdl, c, g);
         p.toggled();
     }
 }
@@ -645,6 +679,8 @@ const Fake = struct {
         is_gc: bool = true,
         label: [:0]const u8 = "Fake Pad",
         controller_type: c_int = 0,
+        /// SDL's controller-database label variant by default.
+        mapping: [:0]const u8 = "030000007e0500000920000000007701,Fake Pad,a:b1,b:b0,x:b3,y:b2,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,",
         guid: [16]u8 = @splat(0),
         buttons: [15]u8 = @splat(0),
         axes: [6]i16 = @splat(0),
@@ -712,6 +748,13 @@ const Fake = struct {
             '0' => "0",
             else => "1",
         };
+    }
+    var mapping_frees: u32 = 0;
+    fn getMapping(c: *Controller) callconv(.c) ?[*:0]u8 {
+        return @constCast(dev(c).mapping.ptr);
+    }
+    fn sdlFree(_: ?*anyopaque) callconv(.c) void {
+        mapping_frees += 1;
     }
     fn getType(c: *Controller) callconv(.c) c_int {
         return dev(c).controller_type;
@@ -789,6 +832,7 @@ const Fake = struct {
         host_joystick = s.host_joystick;
         host_labels = s.host_labels;
         with_get_type = s.get_type;
+        mapping_frees = 0;
         no_signals_hint = 0;
         init_rc = s.rc;
         sdl_api = .{
@@ -809,6 +853,8 @@ const Fake = struct {
             .SDL_GameControllerGetButton = &getButton,
             .SDL_GameControllerGetAxis = &getAxis,
             .SDL_GetHint = &getHint,
+            .SDL_GameControllerMapping = &getMapping,
+            .SDL_free = &sdlFree,
             .SDL_GameControllerGetType = if (with_get_type) &getType else null,
         };
         init();
@@ -1147,6 +1193,54 @@ test "sdl2: label-mode swapping is limited to Nintendo pads, and off when the ho
     pro.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
     _ = drain();
     try testing.expectEqual(Button.right_face_down, faceFor(pro, SDL_CONTROLLER_BUTTON_A).?);
+}
+
+test "sdl2: a host's own Nintendo mapping is taken as written, under label mode too (#27)" {
+    Fake.installSetup(.{ .host_joystick = true });
+    defer deinit();
+
+    // A positional mapping the host installed (no `hint:` field) on a
+    // non-HIDAPI pad: SDL's label mode never touched it.
+    const host = Fake.plug("Nintendo Switch Pro Controller");
+    host.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    host.mapping = "030000007e0500000920000000007701,Pro,a:b0,b:b1,x:b2,y:b3,";
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(host, SDL_CONTROLLER_BUTTON_A).?);
+    try testing.expectEqual(Button.right_face_up, faceFor(host, SDL_CONTROLLER_BUTTON_Y).?);
+    // `faceFor` reads slot 0: unplug each pad before the next.
+    host.present = false;
+    _ = drain();
+
+    // A HIDAPI pad (GUID byte 14 'h') under SDL's own standard mapping: the
+    // driver swapped the buttons by label, so they are swapped back.
+    const sdl_hid = Fake.plug("Nintendo Switch Pro Controller");
+    sdl_hid.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    sdl_hid.guid[14] = 'h';
+    sdl_hid.mapping = "0300000000000000000000000000680,*,a:b0,b:b1,back:b4,x:b2,y:b3,";
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(sdl_hid, SDL_CONTROLLER_BUTTON_B).?);
+    sdl_hid.present = false;
+    _ = drain();
+
+    // A HIDAPI pad whose host mapping already moved the face buttons.
+    const host_hid = Fake.plug("Nintendo Switch Pro Controller");
+    host_hid.controller_type = SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+    host_hid.guid[14] = 'h';
+    host_hid.mapping = "0300000000000000000000000000680,Pro,a:b1,b:b0,x:b3,y:b2,";
+    _ = drain();
+    try testing.expectEqual(Button.right_face_down, faceFor(host_hid, SDL_CONTROLLER_BUTTON_A).?);
+
+    // Every mapping string SDL handed out was freed.
+    try testing.expectEqual(@as(u32, 3), Fake.mapping_frees);
+}
+
+test "sdl2: mappingAppliesLabels (#27)" {
+    try testing.expect(mappingAppliesLabels("g,n,a:b1,b:b0,hint:SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,", false));
+    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,hint:!SDL_GAMECONTROLLER_USE_BUTTON_LABELS:=1,", false));
+    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,x:b2,y:b3,", false));
+    try testing.expect(mappingAppliesLabels("g,n,a:b0,b:b1,x:b2,y:b3,", true));
+    try testing.expect(!mappingAppliesLabels("g,n,a:b0,b:b1,x:b3,y:b2,", true));
+    try testing.expect(!mappingAppliesLabels("g,n,a:b10,b:b1,x:b2,y:b3,", true));
 }
 
 test "sdl2: the hidapi hint follows the param; deinit closes every controller" {
