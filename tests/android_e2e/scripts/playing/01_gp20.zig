@@ -5,6 +5,7 @@
 //!   connected id=<id> name=labelle gp20 virtual pad
 //!   pressed id=<id> button=right_face_down
 //!   axis id=<id> left_x=<v>          (first |left_x| > 0.5)
+//!   trigger id=<id> left_trigger=<v> (first left_trigger > 0.2)
 //!   disconnected id=<id>
 //!
 //! The Android source's controller id is the Android input device id, which
@@ -15,7 +16,9 @@
 //!
 //! A connect proves the JNI glue registered and enumerated the pad; a press
 //! and an axis value prove `core.android` dispatched the pad's input events
-//! to the plugin's listener. Written with `__android_log_write` from liblog
+//! to the plugin's listener. The trigger line proves a partial pull on
+//! AXIS_BRAKE reads before adaptive routing latches GAS/BRAKE (#30): the pad
+//! pulls it to 0.40, below the 0.5 latch threshold. Written with `__android_log_write` from liblog
 //! (the plugin's build hook links it) so nothing depends on how std.log is
 //! routed on Android.
 
@@ -44,6 +47,7 @@ pub fn State(comptime EcsBackend: type) type {
         pad: ?u32 = null,
         pressed: bool = false,
         moved: bool = false,
+        triggered: bool = false,
     };
 }
 
@@ -83,5 +87,10 @@ pub fn tick(_: anytype, state: anytype, _: anytype, _: f32) void {
     if (!state.moved and @abs(x) > 0.5) {
         state.moved = true;
         log("axis id={d} left_x={d:.2}", .{ id, x });
+    }
+    const lt = gamepad.axisValue(id, .left_trigger);
+    if (!state.triggered and lt > 0.2) {
+        state.triggered = true;
+        log("trigger id={d} left_trigger={d:.2}", .{ id, lt });
     }
 }
