@@ -87,6 +87,7 @@ if [ -n "$id" ]; then
   echo "PASS JNI glue registered and enumerated the pad (connect, id $id)"
   expect "pressed id=$id button=right_face_down" 'a pad key reached gamepad.* through the core.android listener'
   expect "axis id=$id left_x=(0\.[5-9][0-9]|1\.00)" 'a pad axis reached gamepad.*'
+  expect "trigger id=$id left_trigger=0\.(3[5-9]|4[0-5])" 'a partial BRAKE pull reads as the left trigger before the latch (#30)'
   expect "disconnected id=$id" 'unplugging the pad disconnects it'
 else
   echo "FAIL JNI glue registered and enumerated the pad (no connect line)"

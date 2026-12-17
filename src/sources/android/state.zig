@@ -351,9 +351,24 @@ const Device = struct {
     /// The quirk to use for *reads*, with the observed trigger override applied.
     /// Copies the device quirk and overrides only `triggers`, so new `Quirk`
     /// fields keep the device's configured value instead of silently defaulting.
+    ///
+    /// Before a latch, a pad on the `.ltrigger_rtrigger` default reads
+    /// GAS/BRAKE *provisionally* while LTRIGGER/RTRIGGER are both at rest and
+    /// GAS/BRAKE carry input past `TRIGGER_REST_DEADZONE` (#30). A pad that
+    /// really reports on GAS/BRAKE then gets a light first pull (say 0.4 on
+    /// BRAKE) instead of 0 until it crosses the latch threshold. Any input on
+    /// LTRIGGER/RTRIGGER keeps the default pair, and explicit `.gas_brake` /
+    /// `.z_rz` quirks are untouched, as the latch is.
     fn effectiveQuirk(self: *const Device) Quirk {
         var q = self.quirk;
-        if (self.trigger_override) |t| q.triggers = t;
+        if (self.trigger_override) |t| {
+            q.triggers = t;
+        } else if (q.triggers == .ltrigger_rtrigger) {
+            const fa = &self.forwarded_axis;
+            const lr = @max(@abs(fa[FA_LTRIGGER]), @abs(fa[FA_RTRIGGER]));
+            const gb = @max(@abs(fa[FA_GAS]), @abs(fa[FA_BRAKE]));
+            if (lr <= TRIGGER_REST_DEADZONE and gb > TRIGGER_REST_DEADZONE) q.triggers = .gas_brake;
+        }
         return q;
     }
 };
@@ -361,6 +376,11 @@ const Device = struct {
 /// Trigger-pair latch threshold. The trigger axes span [0, 1]; half-travel is
 /// well clear of rest noise and below a deliberate pull.
 const TRIGGER_OBSERVE_THRESHOLD: f32 = 0.5;
+
+/// Below this a trigger axis counts as at rest for the provisional GAS/BRAKE
+/// read before the latch (#30): clear of resting noise, far below any pull
+/// a game acts on.
+const TRIGGER_REST_DEADZONE: f32 = 0.05;
 
 /// Hat axis press threshold. The hat reports discrete -1/0/+1, so any
 /// non-trivial deadzone works; 0.5 rejects noise without missing real presses.
@@ -649,6 +669,69 @@ test "state: adaptive trigger routing latches GAS/BRAKE over the name quirk" {
     rest[FA_LTRIGGER] = 0.3; // stray reading on the quirk axis must NOT leak through
     applyMotion(id, rest);
     try std.testing.expectEqual(@as(f32, 0), axisValue(uid, AXIS_LEFT_TRIGGER));
+}
+
+test "state: a partial GAS/BRAKE pull reads before the latch (#30)" {
+    table = .{};
+    const id: i32 = 12;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Xbox Wireless Controller"); // → triggers .ltrigger_rtrigger
+
+    // A light brake (0.4), below the 0.5 latch threshold: it reads now.
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_BRAKE] = 0.4;
+    applyMotion(id, axes);
+    try std.testing.expectEqual(@as(f32, 0.4), axisValue(uid, AXIS_LEFT_TRIGGER));
+    try std.testing.expectEqual(@as(f32, 0), axisValue(uid, AXIS_RIGHT_TRIGGER));
+    try std.testing.expectEqual(@as(f32, 0.4), snapshot(uid).axes[AXIS_LEFT_TRIGGER]);
+    // Provisional only: nothing latched yet.
+    try std.testing.expect(table.find(id).?.trigger_override == null);
+
+    // Released: both pairs at rest read 0 either way.
+    applyMotion(id, @splat(0));
+    try std.testing.expectEqual(@as(f32, 0), axisValue(uid, AXIS_LEFT_TRIGGER));
+
+    // A full pull still latches, as before.
+    axes[FA_BRAKE] = 0.9;
+    applyMotion(id, axes);
+    try std.testing.expectEqual(TriggerSource.gas_brake, table.find(id).?.trigger_override.?);
+}
+
+test "state: resting noise on GAS/BRAKE does not move the triggers off the default (#30)" {
+    table = .{};
+    const id: i32 = 13;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad");
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_GAS] = 0.03; // within the rest deadzone
+    axes[FA_RTRIGGER] = 0.02;
+    applyMotion(id, axes);
+    try std.testing.expectEqual(@as(f32, 0.02), axisValue(uid, AXIS_RIGHT_TRIGGER));
+}
+
+test "state: input on LTRIGGER/RTRIGGER keeps the default pair before the latch (#30)" {
+    table = .{};
+    const id: i32 = 14;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad");
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_LTRIGGER] = 0.3; // a partial pull on the default pair
+    axes[FA_BRAKE] = 0.4; // and something on BRAKE
+    applyMotion(id, axes);
+    try std.testing.expectEqual(@as(f32, 0.3), axisValue(uid, AXIS_LEFT_TRIGGER));
+}
+
+test "state: explicit trigger quirks ignore the provisional GAS/BRAKE read (#30)" {
+    table = .{};
+    const id: i32 = 15;
+    const uid: u32 = @bitCast(id);
+    setDeviceQuirkByName(id, "Pad");
+    table.find(id).?.quirk = .{ .right_stick = .rx_ry, .triggers = .z_rz };
+    var axes: [FORWARDED_AXIS_COUNT]f32 = @splat(0);
+    axes[FA_Z] = 0.2; // the real left trigger
+    axes[FA_BRAKE] = 0.4; // must not take over
+    applyMotion(id, axes);
+    try std.testing.expectEqual(@as(f32, 0.2), axisValue(uid, AXIS_LEFT_TRIGGER));
 }
 
 test "state: trigger routing stays on the quirk when LTRIGGER/RTRIGGER are real" {
