@@ -378,6 +378,88 @@ test "button edges: pressed fires on one pump only, down holds" {
     try testing.expect(Src.isButtonDown(0, 7));
 }
 
+const A: u32 = @backingInt(gamepad.Button.right_face_down);
+const B: u32 = @backingInt(gamepad.Button.left_face_up);
+
+test "released fires on the pump where a held button goes up, and only then (#45)" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+
+    Src.connect(0, "Pad", null);
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(0, A));
+
+    Src.hold(0, .right_face_down, true);
+    Src.hold(0, .left_face_up, true);
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(0, A)); // the press frame
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(0, A)); // held
+
+    Src.hold(0, .right_face_down, false);
+    d.pump(&g, 0.016);
+    try testing.expect(d.isButtonReleased(0, A));
+    try testing.expect(!d.isButtonReleased(0, B)); // still held
+    try testing.expect(!d.isButtonReleased(1, A)); // another slot
+
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(0, A)); // one frame only
+
+    Src.hold(0, .left_face_up, false);
+    d.pump(&g, 0.016);
+    try testing.expect(d.isButtonReleased(0, B));
+}
+
+test "a pad unplugged with a button held is not a release (#45)" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+
+    Src.connect(2, "Pad", null);
+    Src.hold(2, .right_face_down, true);
+    d.pump(&g, 0.016);
+    d.pump(&g, 0.016);
+
+    Src.disconnect(2);
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(2, A));
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(2, A));
+}
+
+test "a new pad in a reused slot does not inherit the old pad's release (#45)" {
+    var d = fresh();
+    defer d.deinit();
+    var g = FakeGame{};
+
+    Src.connect(1, "Old pad", null);
+    Src.hold(1, .right_face_down, true);
+    d.pump(&g, 0.016);
+    d.pump(&g, 0.016);
+
+    // The old pad leaves and a new one takes slot 1 before the next pump:
+    // the source reads the slot as present the whole time.
+    Src.disconnect(1);
+    Src.connect(1, "New pad", null);
+    d.pump(&g, 0.016);
+    try testing.expect(!d.isButtonReleased(1, A));
+
+    // The new pad's own press and release are seen.
+    Src.hold(1, .right_face_down, true);
+    d.pump(&g, 0.016);
+    Src.hold(1, .right_face_down, false);
+    d.pump(&g, 0.016);
+    try testing.expect(d.isButtonReleased(1, A));
+}
+
+test "released is false for an out-of-range slot or button (#45)" {
+    var d = fresh();
+    defer d.deinit();
+    try testing.expect(!d.isButtonReleased(gamepad.driver.released_slots, A));
+    try testing.expect(!d.isButtonReleased(0, gamepad.mapping.MAX_CANONICAL_BUTTON + 1));
+}
+
 test "a game without emitEngineEvent/setPaused/elapsedSeconds still drives the manager" {
     const Bare = struct { unused: u8 = 0 };
     var d = fresh();

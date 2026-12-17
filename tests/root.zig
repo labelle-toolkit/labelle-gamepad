@@ -23,6 +23,7 @@ test "API on the null source reads idle" {
     try testing.expect(!gamepad.isAvailable(0));
     try testing.expect(!gamepad.isButtonDown(0, .right_face_down));
     try testing.expect(!gamepad.isButtonPressed(0, .middle_right));
+    try testing.expect(!gamepad.isButtonReleased(0, .middle_right));
     try testing.expectEqual(@as(f32, 0), gamepad.axisValue(0, .left_x));
     var descs: [4]gamepad.GamepadDescription = undefined;
     try testing.expectEqual(@as(usize, 0), gamepad.describe(&descs));
