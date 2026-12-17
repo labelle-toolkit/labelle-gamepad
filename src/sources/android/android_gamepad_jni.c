@@ -438,42 +438,57 @@ static void cache_input_device_methods(JNIEnv *env) {
     if (input_device_methods_ready()) {
         return;
     }
-    if (g_input_device_cls == NULL) {
+    // Only this (setup) thread writes the class and the ids, so reading them
+    // here without the lock is safe. The listener callbacks read them under
+    // `g_known_lock`, and on a retry they may already be live (#29): look
+    // everything up into locals and publish the class and the four ids
+    // together, under the lock, so a callback never sees a half-updated set.
+    jclass cls = g_input_device_cls;
+    int fresh_cls = 0;
+    if (cls == NULL) {
         jclass local = (*env)->FindClass(env, "android/view/InputDevice");
         if (local == NULL) {
             (*env)->ExceptionClear(env);
             return;
         }
-        jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+        cls = (jclass)(*env)->NewGlobalRef(env, local);
         (*env)->DeleteLocalRef(env, local);
-        if (global == NULL) {
+        if (cls == NULL) {
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
             }
             return;
         }
-        // Published under the lock shutdown frees it under (see
-        // shutdown_with_env).
-        pthread_mutex_lock(&g_known_lock);
-        g_input_device_cls = global;
-        pthread_mutex_unlock(&g_known_lock);
+        fresh_cls = 1;
     }
     // A failed GetStaticMethodID/GetMethodID throws NoSuchMethodError; clear
     // it after EACH lookup, since no JNI call may run with one pending. A
     // failed lookup leaves its id NULL, and probe_and_emit_add refuses to run
     // with any NULL id.
-    g_mid_get_device = (*env)->GetStaticMethodID(
-        env, g_input_device_cls, "getDevice", "(I)Landroid/view/InputDevice;");
+    jmethodID get_device = (*env)->GetStaticMethodID(
+        env, cls, "getDevice", "(I)Landroid/view/InputDevice;");
     lbl_clear_exception(env);
-    g_mid_get_name = (*env)->GetMethodID(
-        env, g_input_device_cls, "getName", "()Ljava/lang/String;");
+    jmethodID get_name = (*env)->GetMethodID(
+        env, cls, "getName", "()Ljava/lang/String;");
     lbl_clear_exception(env);
-    g_mid_get_descriptor = (*env)->GetMethodID(
-        env, g_input_device_cls, "getDescriptor", "()Ljava/lang/String;");
+    jmethodID get_descriptor = (*env)->GetMethodID(
+        env, cls, "getDescriptor", "()Ljava/lang/String;");
     lbl_clear_exception(env);
-    g_mid_get_sources = (*env)->GetMethodID(
-        env, g_input_device_cls, "getSources", "()I");
+    jmethodID get_sources = (*env)->GetMethodID(
+        env, cls, "getSources", "()I");
     lbl_clear_exception(env);
+
+    // Published under the lock the callbacks read them under, and shutdown
+    // frees the class under (see shutdown_with_env).
+    pthread_mutex_lock(&g_known_lock);
+    if (fresh_cls) {
+        g_input_device_cls = cls;
+    }
+    g_mid_get_device = get_device;
+    g_mid_get_name = get_name;
+    g_mid_get_descriptor = get_descriptor;
+    g_mid_get_sources = get_sources;
+    pthread_mutex_unlock(&g_known_lock);
 }
 
 // Acquire the InputManager via Context.getSystemService(Context.INPUT_SERVICE).
