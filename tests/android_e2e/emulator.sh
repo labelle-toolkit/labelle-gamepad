@@ -25,7 +25,8 @@ adb shell am start -S -n "$pkg/labelle.android.LabelleActivity"
 
 started=0
 for _ in $(seq 1 90); do
-  if adb logcat -d -s gp20:I | grep -q 'gp20: started'; then started=1; break; fi
+  # `-v raw`: the message alone, no tag column (threadtime pads the tag).
+  if adb logcat -d -v raw -s gp20:I | grep -qx 'started'; then started=1; break; fi
   sleep 2
 done
 if [ "$started" != 1 ]; then
@@ -42,17 +43,25 @@ sleep 2
 
 adb exec-out screencap -p > "$logs/screen.png" || true
 adb logcat -d > "$logs/logcat.txt"
-adb logcat -d -s gp20:I > "$logs/gp20.txt"
+adb logcat -d -v raw -s gp20:I > "$logs/gp20.txt"
 cat "$logs/gp20.txt"
 
+# The Android source's controller id is the Android input device id: read it
+# from the connect line rather than assuming one.
+id=$(sed -n 's/^connected id=\([0-9][0-9]*\) name=labelle gp20 virtual pad$/\1/p' "$logs/gp20.txt" | head -n 1)
 fail=0
 expect() {
-  if grep -qE "$1" "$logs/gp20.txt"; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi
+  if grep -qxE "$1" "$logs/gp20.txt"; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi
 }
-expect 'gp20: connected id=0' 'JNI glue registered and enumerated the pad (connect)'
-expect 'gp20: pressed id=0 button=right_face_down' 'a pad key reached gamepad.* through the core.android listener'
-expect 'gp20: axis id=0 left_x=0\.[5-9]|left_x=1\.00' 'a pad axis reached gamepad.*'
-expect 'gp20: disconnected id=0' 'unplugging the pad disconnects it'
+if [ -n "$id" ]; then
+  echo "PASS JNI glue registered and enumerated the pad (connect, id $id)"
+  expect "pressed id=$id button=right_face_down" 'a pad key reached gamepad.* through the core.android listener'
+  expect "axis id=$id left_x=(0\.[5-9][0-9]|1\.00)" 'a pad axis reached gamepad.*'
+  expect "disconnected id=$id" 'unplugging the pad disconnects it'
+else
+  echo "FAIL JNI glue registered and enumerated the pad (no connect line)"
+  fail=1
+fi
 if [ "$fail" != 0 ]; then
   grep -E 'gamepad|labelle|AndroidRuntime|FATAL' "$logs/logcat.txt" | tail -80 || true
 fi

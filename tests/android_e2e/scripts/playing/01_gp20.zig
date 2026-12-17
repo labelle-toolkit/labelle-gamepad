@@ -1,11 +1,17 @@
 //! Logs what the gamepad plugin reports, to logcat under the tag `gp20`, so
 //! the emulator job (#20) can assert on it:
 //!
-//!   gp20: started
-//!   gp20: connected id=0
-//!   gp20: pressed id=0 button=right_face_down
-//!   gp20: axis id=0 left_x=<v>          (first |left_x| > 0.5)
-//!   gp20: disconnected id=0
+//!   started
+//!   connected id=<id> name=labelle gp20 virtual pad
+//!   pressed id=<id> button=right_face_down
+//!   axis id=<id> left_x=<v>          (first |left_x| > 0.5)
+//!   disconnected id=<id>
+//!
+//! The Android source's controller id is the Android input device id, which
+//! is large and not known in advance, so the pad is found through
+//! `gamepad.describe()` by the name the uinput pad gives it
+//! (`tools/android_uinput_pad.zig`), and the job reads the id from the
+//! `connected` line.
 //!
 //! A connect proves the JNI glue registered and enumerated the pad; a press
 //! and an axis value prove `core.android` dispatched the pad's input events
@@ -21,7 +27,8 @@ pub const game_states = .{"playing"};
 extern "log" fn __android_log_write(prio: c_int, tag: [*:0]const u8, text: [*:0]const u8) c_int;
 const ANDROID_LOG_INFO: c_int = 4;
 
-const WATCHED: u32 = 4;
+/// The name `tools/android_uinput_pad.zig` gives its device.
+const PAD_NAME = "labelle gp20 virtual pad";
 
 fn log(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
@@ -33,9 +40,10 @@ pub fn State(comptime EcsBackend: type) type {
     _ = EcsBackend;
     return struct {
         started: bool = false,
-        seen: [WATCHED]bool = @splat(false),
-        pressed: [WATCHED]bool = @splat(false),
-        moved: [WATCHED]bool = @splat(false),
+        /// The pad's controller id while it is connected.
+        pad: ?u32 = null,
+        pressed: bool = false,
+        moved: bool = false,
     };
 }
 
@@ -44,22 +52,32 @@ pub fn tick(_: anytype, state: anytype, _: anytype, _: f32) void {
         state.started = true;
         log("started", .{});
     }
-    for (0..WATCHED) |i| {
-        const id: u32 = @intCast(i);
-        const now = gamepad.isAvailable(id);
-        if (now != state.seen[i]) {
-            log("{s} id={d}", .{ if (now) "connected" else "disconnected", id });
-            state.seen[i] = now;
+
+    if (state.pad) |id| {
+        if (!gamepad.isAvailable(id)) {
+            log("disconnected id={d}", .{id});
+            state.pad = null;
+            return;
         }
-        if (!now) continue;
-        if (!state.pressed[i] and gamepad.isButtonPressed(id, .right_face_down)) {
-            state.pressed[i] = true;
-            log("pressed id={d} button=right_face_down", .{id});
+    } else {
+        var descs: [8]gamepad.GamepadDescription = undefined;
+        const n = gamepad.describe(&descs);
+        for (descs[0..n]) |*d| {
+            if (!d.connected or !std.mem.eql(u8, d.nameSlice(), PAD_NAME)) continue;
+            state.pad = d.slot;
+            log("connected id={d} name={s}", .{ d.slot, d.nameSlice() });
+            break;
         }
-        const x = gamepad.axisValue(id, .left_x);
-        if (!state.moved[i] and @abs(x) > 0.5) {
-            state.moved[i] = true;
-            log("axis id={d} left_x={d:.2}", .{ id, x });
-        }
+    }
+
+    const id = state.pad orelse return;
+    if (!state.pressed and gamepad.isButtonPressed(id, .right_face_down)) {
+        state.pressed = true;
+        log("pressed id={d} button=right_face_down", .{id});
+    }
+    const x = gamepad.axisValue(id, .left_x);
+    if (!state.moved and @abs(x) > 0.5) {
+        state.moved = true;
+        log("axis id={d} left_x={d:.2}", .{ id, x });
     }
 }
