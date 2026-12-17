@@ -19,6 +19,10 @@ crash_report() {
   adb shell 'ls -t /data/tombstones 2>/dev/null | head -1' | tr -d '\r' | while read -r t; do
     [ -n "$t" ] && adb shell cat "/data/tombstones/$t" | head -120
   done || true
+  if grep -q 'F DEBUG.*libndk_translation' "$1/logcat.txt"; then
+    echo "gp20: the crash is inside the emulator's ARM translator (libndk_translation)," \
+      "not in the game: this image cannot run an instruction of the arm64 APK"
+  fi
 }
 
 serial=$(adb get-serialno)

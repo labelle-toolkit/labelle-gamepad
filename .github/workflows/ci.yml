@@ -174,7 +174,11 @@ jobs:
       - name: Run on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          # The APK is arm64-v8a only; x86_64 images run it through ARM
+          # translation (libndk_translation). API 30's translator rejects a
+          # NEON scalar instruction the game uses (SIGILL in
+          # DecodeSimdScalarTwoRegMisc); API 34's is newer.
+          api-level: 34
           target: google_apis
           arch: x86_64
           force-avd-creation: false
