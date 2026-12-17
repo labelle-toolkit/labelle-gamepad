@@ -125,6 +125,26 @@ pub fn build(b: *std.Build) void {
     } else {
         test_step.dependOn(&b.addRunArtifact(unit_tests).step);
         test_step.dependOn(&b.addRunArtifact(api_tests).step);
+        // The Android JNI glue on the host, against a fake JavaVM/JNIEnv
+        // (#29). It needs the NDK's `jni.h`, so it runs when an NDK is found
+        // (as on the CI runners) and is skipped otherwise.
+        if (androidSysroot(b, ndk_option)) |sysroot| {
+            const jni_h = b.addWriteFiles();
+            _ = jni_h.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr/include/jni.h" }) }, "jni.h");
+            const harness_mod = b.createModule(.{
+                .root_source_file = b.path("tests/jni_harness_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            harness_mod.addIncludePath(b.path("tests/jni_harness/include"));
+            harness_mod.addIncludePath(jni_h.getDirectory());
+            const c_flags: []const []const u8 = &.{ "-std=c11", "-Wall", "-Werror", "-D__ANDROID__=1" };
+            harness_mod.addCSourceFile(.{ .file = b.path("src/sources/android/android_gamepad_jni.c"), .flags = c_flags });
+            harness_mod.addCSourceFile(.{ .file = b.path("tests/jni_harness/fake_jni.c"), .flags = c_flags });
+            const harness = b.addTest(.{ .name = "jni-harness", .root_module = harness_mod });
+            test_step.dependOn(&b.addRunArtifact(harness).step);
+        }
     }
 
     // Runtime probe: the plugin's public API against uinput pads on Linux,

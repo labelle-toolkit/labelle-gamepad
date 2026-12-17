@@ -254,7 +254,9 @@ zig build probe -Dprobe-source=sdl2     # the probe on the SDL2 source (put SDL2
 python tools/xinput_feeder.py --ds4     # pad B as a DualShock 4, for the SDL2 source
 ```
 
-CI runs the tests on Linux, macOS and Windows, the compile check for Linux
+CI runs the tests on Linux, macOS and Windows (with an NDK on the host, they
+include the Android JNI glue's setup against a fake JNIEnv,
+`tests/jni_harness_test.zig`), the compile check for Linux
 (glibc, musl, Android, with the JNI glue against the runner's NDK), Windows,
 macOS, iOS and tvOS targets, and the uinput runtime check on Linux. iOS and
 tvOS cannot be linked without an Apple SDK, so their check compiles the tests
