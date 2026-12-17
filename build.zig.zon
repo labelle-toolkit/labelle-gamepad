@@ -1,6 +1,6 @@
 .{
     .name = .labelle_gamepad,
-    .version = "0.3.2",
+    .version = "0.3.3",
     .fingerprint = 0x9658bd9cd730ba21,
     .minimum_zig_version = "0.17.1",
     // The plugin talks to the game through `anytype` (`Systems`,
