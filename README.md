@@ -70,6 +70,7 @@ pub fn tick(game: anytype, _: anytype, _: anytype, _: f32) void {
 | `gamepad.isAvailable(id)` | `game.isGamepadAvailable(id)` |
 | `gamepad.isButtonDown(id, button)` | `game.isGamepadButtonDown(id, button)` |
 | `gamepad.isButtonPressed(id, button)` | `game.isGamepadButtonPressed(id, button)` |
+| `gamepad.isButtonReleased(id, button)` | new: the frame the button goes up (no engine equivalent) |
 | `gamepad.axisValue(id, axis)` | `game.getGamepadAxisValue(id, axis)` |
 | `gamepad.describe(&buf)` | `Input.describeGamepads(&buf)` |
 

@@ -91,6 +91,13 @@ pub fn isButtonPressed(id: u32, button: Button) bool {
     return ActiveSource.isButtonPressed(id, mapping.buttonCode(button));
 }
 
+/// True only on the frame `button` went from down to up on controller `id`
+/// (#45). Losing the controller, or a new one taking its slot, is not a
+/// release.
+pub fn isButtonReleased(id: u32, button: Button) bool {
+    return state.isButtonReleased(id, mapping.buttonCode(button));
+}
+
 /// Normalized axis value: sticks in [-1, 1], triggers in [0, 1].
 pub fn axisValue(id: u32, axis: Axis) f32 {
     return ActiveSource.axisValue(id, mapping.axisCode(axis));

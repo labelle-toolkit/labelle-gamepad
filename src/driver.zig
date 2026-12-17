@@ -6,7 +6,9 @@
 //!      `engine__gamepad_connected` / `engine__gamepad_disconnected`),
 //!   2. feeds the same edges to the ControllerManager,
 //!   3. calls `Source.update()` so button/axis state and the
-//!      `isButtonPressed` edges are fresh for this frame,
+//!      `isButtonPressed` edges are fresh for this frame, then records
+//!      which buttons are down on each slot, for the `isButtonReleased`
+//!      edge (down at the previous update, up at this one; #45),
 //!   4. advances the manager's debounce clock and emits its player-level
 //!      events (`gamepad.controller_available`, `gamepad.player_joined`, …),
 //!      applying the opt-in auto-pause.
@@ -41,11 +43,25 @@
 const std = @import("std");
 const types = @import("types.zig");
 const cm = @import("controller_manager.zig");
+const mapping = @import("mapping.zig");
 
 /// Hotplug edges drained per `pollEvents` call. The driver keeps draining
 /// while a call fills the buffer, up to `max_drain_rounds` calls a frame.
 pub const drain_capacity = 16;
 pub const max_drain_rounds = 4;
+
+/// Slots whose button state the driver records for `isButtonReleased`
+/// (#45): the most any source tracks (the Linux source's 32). A slot at or
+/// past this never reports a release.
+pub const released_slots = 32;
+
+/// One bit per canonical button code (0..`MAX_CANONICAL_BUTTON`).
+const ButtonMask = u32;
+
+comptime {
+    if (mapping.MAX_CANONICAL_BUTTON >= @bitSizeOf(ButtonMask))
+        @compileError("canonical button codes no longer fit the driver's button mask");
+}
 
 pub fn Driver(comptime Source: type, comptime Manager: type) type {
     return struct {
@@ -77,6 +93,12 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
         ticked_this_frame: bool = false,
         /// Fallback clock for games without `elapsedSeconds()`.
         fallback_clock: f64 = 0,
+        /// Buttons down on each slot at the previous and at the latest
+        /// `Source.update()`, for `isButtonReleased` (#45). Cleared on every
+        /// hotplug edge for the slot, so a disconnect, or a new pad in a
+        /// reused slot, never reads as a release.
+        down_prev: [released_slots]ButtonMask = @splat(0),
+        down_now: [released_slots]ButtonMask = @splat(0),
 
         pub fn init(self: *Self) void {
             if (self.source_ready) return;
@@ -143,12 +165,53 @@ pub fn Driver(comptime Source: type, comptime Manager: type) type {
             }
 
             Source.update();
+            self.sampleButtons();
 
             self.manager.advance(t);
             self.drainManager(game);
         }
 
+        /// True only on the update where `button` (a canonical code) went
+        /// from down to up on `slot`: the mirror of `Source.isButtonPressed`.
+        /// A press and release that both fall between two updates is not
+        /// seen, as with `isButtonDown`.
+        pub fn isButtonReleased(self: *const Self, slot: u32, button: u32) bool {
+            if (slot >= released_slots or button > mapping.MAX_CANONICAL_BUTTON) return false;
+            const bit = @as(ButtonMask, 1) << @intCast(button);
+            return self.down_prev[slot] & bit != 0 and self.down_now[slot] & bit == 0;
+        }
+
+        /// Shift this update's button state into `down_prev` and read the
+        /// new one. A slot with no controller reads nothing down and keeps
+        /// no previous state, so losing a pad never reads as a release.
+        fn sampleButtons(self: *Self) void {
+            for (&self.down_prev, &self.down_now, 0..) |*prev, *cur, i| {
+                const slot: u32 = @intCast(i);
+                if (!Source.isAvailable(slot)) {
+                    prev.* = 0;
+                    cur.* = 0;
+                    continue;
+                }
+                prev.* = cur.*;
+                var mask: ButtonMask = 0;
+                var code: u32 = 0;
+                while (code <= mapping.MAX_CANONICAL_BUTTON) : (code += 1) {
+                    if (Source.isButtonDown(slot, code)) mask |= @as(ButtonMask, 1) << @intCast(code);
+                }
+                cur.* = mask;
+            }
+        }
+
+        fn forgetButtons(self: *Self, slot: u32) void {
+            if (slot >= released_slots) return;
+            self.down_prev[slot] = 0;
+            self.down_now[slot] = 0;
+        }
+
         fn handleHotplug(self: *Self, game: anytype, ev: types.GamepadEvent) void {
+            // Whatever the slot held belongs to the pad that left or to
+            // nothing; the next update starts it from scratch.
+            self.forgetButtons(ev.slot);
             switch (ev.kind) {
                 .connected => {
                     emit(game, "gamepad__connected", .{
