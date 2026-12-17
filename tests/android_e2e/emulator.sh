@@ -10,6 +10,17 @@ apk=$1 pad=$2 logs=$3
 pkg=com.labelle.validate.gamepad
 mkdir -p "$logs"
 
+# What a failed run shows: the app's own log lines and, after a native crash,
+# the whole tombstone (debuggerd's `F DEBUG` lines: signal, registers,
+# backtrace), which logcat filters by tag would otherwise cut to frame #00.
+crash_report() {
+  grep -E " ($(adb shell pidof -s "$pkg" 2>/dev/null || echo none)) |F DEBUG|AndroidRuntime|labelle|bgfx|gamepad|gp20" "$1/logcat.txt" \
+    | grep -v 'Access denied finding property' | tail -150 || true
+  adb shell 'ls -t /data/tombstones 2>/dev/null | head -1' | tr -d '\r' | while read -r t; do
+    [ -n "$t" ] && adb shell cat "/data/tombstones/$t" | head -120
+  done || true
+}
+
 serial=$(adb get-serialno)
 case "$serial" in
   emulator-*) ;;
@@ -32,7 +43,7 @@ done
 if [ "$started" != 1 ]; then
   adb logcat -d > "$logs/logcat.txt" || true
   echo "gp20: the game never logged 'started'"
-  grep -E 'AndroidRuntime|FATAL|libc|labelle|bgfx|gamepad' "$logs/logcat.txt" | tail -60 || true
+  crash_report "$logs"
   exit 1
 fi
 
@@ -63,6 +74,6 @@ else
   fail=1
 fi
 if [ "$fail" != 0 ]; then
-  grep -E 'gamepad|labelle|AndroidRuntime|FATAL' "$logs/logcat.txt" | tail -80 || true
+  crash_report "$logs"
 fi
 exit "$fail"
