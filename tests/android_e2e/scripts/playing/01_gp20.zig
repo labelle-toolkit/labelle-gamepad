@@ -64,6 +64,10 @@ pub fn tick(_: anytype, state: anytype, _: anytype, _: f32) void {
         const n = gamepad.describe(&descs);
         for (descs[0..n]) |*d| {
             if (!d.connected or !std.mem.eql(u8, d.nameSlice(), PAD_NAME)) continue;
+            // `describe` lists a pad before its connect is delivered;
+            // `isAvailable` turns true only after. Adopting it earlier would
+            // log a false `disconnected` on the next frame.
+            if (!gamepad.isAvailable(d.slot)) continue;
             state.pad = d.slot;
             log("connected id={d} name={s}", .{ d.slot, d.nameSlice() });
             break;
