@@ -1,11 +1,11 @@
-# 99-labelle-gamepads.rules — grant the logged-in user access to gamepad /
+# 70-labelle-gamepads.rules — grant the logged-in user access to gamepad /
 # joystick input device nodes so the labelle-gamepad plugin's Linux evdev
 # source can open /dev/input/event* without root or `input`-group membership.
 #
 # See docs/gamepad-linux.md in labelle-gamepad (moved from labelle-assembler).
 #
 # Install:
-#   sudo cp 99-labelle-gamepads.rules /etc/udev/rules.d/
+#   sudo cp 70-labelle-gamepads.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules
 #   sudo udevadm trigger --subsystem-match=input
 # then replug the controller.
@@ -16,6 +16,13 @@
 # access to whoever is the active session at the seat — the modern, group-less
 # approach. We tag BOTH the evdev `event*` node (what labelle reads) and the
 # legacy `js*` joydev node (so other tools keep working).
+#
+# Why 70: udev runs rule files in file-name order, and systemd turns the
+# `uaccess` tag into an ACL in 73-seat-late.rules
+# (`TAG=="uaccess", ... RUN{builtin}+="uaccess"`). A tag added by a later
+# file (this rule used to be 99-…) comes too late and grants nothing. The
+# rule also needs ID_INPUT_JOYSTICK, which 60-input-id.rules sets, so it
+# must sort between 60 and 73.
 
 SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"
 SUBSYSTEM=="input", KERNEL=="js*", ENV{ID_INPUT_JOYSTICK}=="1", TAG+="uaccess"

@@ -981,7 +981,7 @@ const LinuxSource = struct {
         perm_hint_logged = true;
         std.log.scoped(.gamepad).warn(
             "permission denied opening {s}: add your user to the 'input' group " ++
-                "or install a udev rule (e.g. 99-labelle-gamepads.rules with uaccess). " ++
+                "or install a udev rule (e.g. 70-labelle-gamepads.rules with uaccess). " ++
                 "Device is detected but cannot be read.",
             .{path},
         );

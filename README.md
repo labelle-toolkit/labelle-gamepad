@@ -134,7 +134,7 @@ dependency. Android is the exception, see [Android](#android).
 
 The evdev source needs no build dependency: libudev is loaded at runtime.
 To read a pad, the user needs access to `/dev/input/event*`. Install the
-udev rule shipped in [`share/udev/99-labelle-gamepads.rules`](share/udev/99-labelle-gamepads.rules)
+udev rule shipped in [`share/udev/70-labelle-gamepads.rules`](share/udev/70-labelle-gamepads.rules)
 or join the `input` group. A pad the game can see but not open still fires
 `gamepad.connected`, and `gamepad.describe` reports it as
 `.permission_denied`. Details, Flatpak and troubleshooting:
