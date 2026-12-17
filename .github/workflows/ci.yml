@@ -182,7 +182,10 @@ jobs:
           target: google_apis
           arch: x86_64
           force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          # -feature -Vulkan: the emulator's host side aborts on a Vulkan
+          # structure bgfx queries (FRAGMENT_SHADING_RATE_PROPERTIES_KHR), which
+          # kills the whole emulator; without guest Vulkan bgfx uses GLES.
+          emulator-options: -no-window -gpu swiftshader_indirect -feature -Vulkan -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash tests/android_e2e/emulator.sh out/gp20.apk out/android_uinput_pad logs
 

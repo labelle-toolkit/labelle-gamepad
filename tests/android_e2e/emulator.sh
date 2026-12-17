@@ -25,6 +25,15 @@ crash_report() {
   fi
 }
 
+# Any step that fails under `set -e` (install, the pad's open/ioctl) still
+# leaves the full logcat and the crash report in the uploaded logs.
+on_error() {
+  adb logcat -d > "$logs/logcat.txt" 2>/dev/null || true
+  echo "gp20: a step failed (line $1); logcat saved"
+  crash_report "$logs"
+}
+trap 'on_error $LINENO' ERR
+
 serial=$(adb get-serialno)
 case "$serial" in
   emulator-*) ;;
@@ -40,12 +49,18 @@ adb shell am start -S -n "$pkg/labelle.android.LabelleActivity"
 
 started=0
 for _ in $(seq 1 90); do
+  # A dead emulator makes adb wait for a device forever: bound each call,
+  # and stop as soon as the device is gone.
+  if ! timeout 20 adb get-state >/dev/null 2>&1; then
+    echo "gp20: the emulator went away while the game was starting (see the emulator's own log above)"
+    exit 1
+  fi
   # `-v raw`: the message alone, no tag column (threadtime pads the tag).
-  if adb logcat -d -v raw -s gp20:I | grep -qx 'started'; then started=1; break; fi
+  if timeout 20 adb logcat -d -v raw -s gp20:I | grep -qx 'started'; then started=1; break; fi
   sleep 2
 done
 if [ "$started" != 1 ]; then
-  adb logcat -d > "$logs/logcat.txt" || true
+  timeout 60 adb logcat -d > "$logs/logcat.txt" || true
   echo "gp20: the game never logged 'started'"
   crash_report "$logs"
   exit 1
