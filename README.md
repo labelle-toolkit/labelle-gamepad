@@ -258,5 +258,9 @@ CI runs the tests on Linux, macOS and Windows, the compile check for Linux
 (glibc, musl, Android, with the JNI glue against the runner's NDK), Windows,
 macOS, iOS and tvOS targets, and the uinput runtime check on Linux. iOS and
 tvOS cannot be linked without an Apple SDK, so their check compiles the tests
-to objects; Android's does too, since only a game links the NDK. Nothing runs
-the Android source on a device or an emulator yet.
+to objects; Android's does too, since only a game links the NDK. For Android,
+CI also builds a minimal bgfx game with this plugin (`android-apk`,
+`tests/android_e2e/run.py`) and runs it on an x86_64 emulator
+(`android-emulator`, `tests/android_e2e/emulator.sh`): a uinput pad is created
+in the emulator, and the job checks that the game sees it connect, a button,
+an axis and the disconnect. The Java hotplug shim is not covered by that run.

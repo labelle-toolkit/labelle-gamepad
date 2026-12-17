@@ -1,0 +1,17 @@
+{
+    // One rectangle, so a screenshot shows the game is up.
+    "name": "main",
+    "children": [
+        {
+            "name": "rect",
+            "components": {
+                "Position": { "x": 400, "y": 300 },
+                "Shape": {
+                    "shape": { "rectangle": { "width": 160, "height": 160 } },
+                    "color": { "r": 60, "g": 120, "b": 220, "a": 255 },
+                    "layer": "ui"
+                }
+            }
+        }
+    ]
+}

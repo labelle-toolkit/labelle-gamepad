@@ -1,0 +1,26 @@
+// Android emulator run of the gamepad source (#20): a minimal bgfx game that
+// declares this plugin. `@GAMEPAD@` is replaced with this checkout's path by
+// tests/android_e2e/run.py (a `local:` dependency on the code under test).
+.{
+    .name = "gp20",
+    .title = "labelle-gamepad Android e2e",
+    .width = 800,
+    .height = 600,
+    .target_fps = 60,
+    .backend = .bgfx,
+    .backend_package = .{ .name = "bgfx", .repo = "github.com/labelle-toolkit/labelle-bgfx", .version = "0.59.1" },
+    .y_axis = .down,
+    .ecs = .zig_ecs,
+    .states = .{"playing"},
+    .layers = .{ .{ .name = "ui", .order = 0, .space = .screen } },
+    .plugins = .{
+        .{ .name = "android", .repo = "github.com/labelle-toolkit/labelle-android", .version = "0.11.1" },
+        .{ .name = "gamepad", .repo = "local:@GAMEPAD@", .version = "0.4.0" },
+    },
+    .provider_config = .{ .{ .package = "android", .file = "providers/android.json" } },
+    .core_version = "4.0.0",
+    .engine_version = "7.0.0",
+    .gfx_version = "3.0.0",
+    .labelle_version = "6.1.0",
+    .assembler_version = "0.148.0",
+}
