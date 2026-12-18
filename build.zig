@@ -22,7 +22,8 @@ const std = @import("std");
 ///                              ANDROID_NDK). For iOS and tvOS, which
 ///                              cannot be linked without an Apple SDK, the
 ///                              tests are compiled to objects and the probe
-///                              is skipped.
+///                              is skipped; the same for wasm32-emscripten,
+///                              which only emcc links.
 ///   zig build probe            install zig-out/bin/evdev-probe, the runtime
 ///                              probe: Linux uinput check
 ///                              (tools/run_detection_check.sh), on Windows
@@ -167,7 +168,11 @@ pub fn build(b: *std.Build) void {
     // the same tests to objects: full semantic analysis, no link. The
     // probe is a desktop tool and is skipped.
     const apple_mobile = t.os.tag == .ios or t.os.tag == .tvos;
-    if (apple_mobile) {
+    // wasm32-emscripten: a game links with emcc, which also resolves the web
+    // source's `labelle_gamepad_web_*` externs from web/gamepad.lib.js. Zig
+    // alone cannot, so the check compiles the tests to objects there too.
+    const emscripten = t.os.tag == .emscripten;
+    if (apple_mobile or emscripten) {
         const unit_obj = b.addTest(.{
             .name = "unit",
             .root_module = unit_tests.root_module,
@@ -258,7 +263,7 @@ fn ndkTriple(t: std.Target) []const u8 {
 /// `.source` values the probe can be built with: the plugin's `Source`
 /// param. An enum, so `-Dprobe-source` rejects anything else at configure
 /// time instead of writing it into the generated params file.
-const ProbeSource = enum { auto, none, evdev, xinput, apple_gc, sdl2, android };
+const ProbeSource = enum { auto, none, evdev, xinput, apple_gc, sdl2, android, web };
 
 /// The probe executable, against a `plugin_params` built from `source` and
 /// `hidapi`. On Android an object (only a game links the NDK and the JNI
@@ -274,7 +279,7 @@ fn addProbe(
     hidapi: bool,
 ) *std.Build.Step.Compile {
     const params = b.addWriteFiles().add(b.fmt("{s}_params.zig", .{name}), b.fmt(
-        "pub const Source = enum {{ auto, none, evdev, xinput, apple_gc, sdl2, android }};\n" ++
+        "pub const Source = enum {{ auto, none, evdev, xinput, apple_gc, sdl2, android, web }};\n" ++
             "pub const source: Source = .{t};\n" ++
             "pub const hidapi: bool = {};\n" ++
             "pub const max_players: i64 = 8;\n",

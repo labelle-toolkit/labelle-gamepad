@@ -24,15 +24,24 @@
         // null source everywhere; `.evdev` forces the Linux source
         // (Linux-only), `.android` the Android one (Android-only), `.xinput`
         // the Windows one (Windows-only) and `.apple_gc` the Apple one
-        // (macOS, iOS, tvOS). `.sdl2` is the opt-in SDL2 source (Windows,
-        // desktop Linux, macOS): SDL2 is loaded at runtime and the game ships
-        // it; `.auto` never picks it. More sources join this list as they
-        // ship (Epic labelle-toolkit/labelle-gamepad#1).
-        .{ .name = "source", .type = .@"enum", .values = .{ "auto", "none", "evdev", "xinput", "apple_gc", "sdl2", "android" }, .default = "auto" },
+        // (macOS, iOS, tvOS), `.web` the browser Gamepad API one (wasm only,
+        // labelle-toolkit/labelle-gamepad#55; `.auto` picks it on wasm). `.sdl2`
+        // is the opt-in SDL2 source (Windows, desktop Linux, macOS): SDL2 is
+        // loaded at runtime and the game ships it; `.auto` never picks it.
+        // More sources join this list as they ship (Epic
+        // labelle-toolkit/labelle-gamepad#1).
+        .{ .name = "source", .type = .@"enum", .values = .{ "auto", "none", "evdev", "xinput", "apple_gc", "sdl2", "android", "web" }, .default = "auto" },
         // SDL2 HIDAPI drivers (PlayStation / Switch pads). Only the SDL2
         // source reads it (labelle-toolkit/labelle-gamepad#6).
         .{ .name = "hidapi", .type = .bool, .default = false },
         // Player slots in the ControllerManager, 1..64.
         .{ .name = "max_players", .type = .i64, .default = 8 },
+    },
+    // The web source's JavaScript (src/sources/web.zig): an emcc
+    // --js-library with the `labelle_gamepad_web_*` functions. labelle-web
+    // (0.9.0+, with assembler 0.151.0+) adds it to the wasm link; other
+    // targets ignore it (labelle-toolkit/labelle-web#55).
+    .web_js = .{
+        .library = "web/gamepad.lib.js",
     },
 }

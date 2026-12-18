@@ -23,6 +23,7 @@
         "plugin.labelle",
         "plugin.hook.zig",
         "src",
+        "web",
         "docs",
         "share",
         "README.md",

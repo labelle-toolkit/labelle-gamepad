@@ -4,23 +4,25 @@
 //! API. Exactly one source is compiled into a game, chosen at comptime from
 //! the build target and the project's `.source` param:
 //!
-//! | `.source`   | Linux (not Android) | Android       | Windows       | macOS         | iOS, tvOS     | everything else |
-//! |-------------|---------------------|---------------|---------------|---------------|---------------|-----------------|
-//! | `.auto`     | evdev               | android       | xinput        | apple_gc      | apple_gc      | null (*)        |
-//! | `.evdev`    | evdev               | compile error | compile error | compile error | compile error | compile error   |
-//! | `.android`  | compile error       | android       | compile error | compile error | compile error | compile error   |
-//! | `.xinput`   | compile error       | compile error | xinput        | compile error | compile error | compile error   |
-//! | `.apple_gc` | compile error       | compile error | compile error | apple_gc      | apple_gc      | compile error   |
-//! | `.sdl2`     | sdl2                | compile error | sdl2          | sdl2          | compile error | compile error   |
-//! | `.none`     | null                | null          | null          | null          | null          | null            |
+//! | `.source`   | Linux (not Android) | Android       | Windows       | macOS         | iOS, tvOS     | wasm (emscripten) | everything else |
+//! |-------------|---------------------|---------------|---------------|---------------|---------------|-------------------|-----------------|
+//! | `.auto`     | evdev               | android       | xinput        | apple_gc      | apple_gc      | web               | null            |
+//! | `.evdev`    | evdev               | compile error | compile error | compile error | compile error | compile error     | compile error   |
+//! | `.android`  | compile error       | android       | compile error | compile error | compile error | compile error     | compile error   |
+//! | `.xinput`   | compile error       | compile error | xinput        | compile error | compile error | compile error     | compile error   |
+//! | `.apple_gc` | compile error       | compile error | compile error | apple_gc      | apple_gc      | compile error     | compile error   |
+//! | `.sdl2`     | sdl2                | compile error | sdl2          | sdl2          | compile error | compile error     | compile error   |
+//! | `.web`      | compile error       | compile error | compile error | compile error | compile error | web               | compile error   |
+//! | `.none`     | null                | null          | null          | null          | null          | null              | null            |
 //!
 //! `.sdl2` is opt-in only: SDL2 is loaded at runtime (never linked) and the
 //! game ships it. `.auto` never picks it.
 //!
-//! (*) Native sources land one ticket at a time (Epic
-//! labelle-toolkit/labelle-gamepad#1): web (#8). Until a target's source
-//! ships, `.auto` picks the null source. Android reports `os == .linux` but
-//! gets its own source, never evdev.
+//! `.web` (and `.auto` on wasm) is the browser Gamepad API source (#55). Its
+//! JavaScript (`web/gamepad.lib.js`) reaches the emcc link through
+//! `.web_js` in `plugin.labelle`. A target with no native source (freestanding
+//! wasm, other OSes) gets the null source from `.auto`. Android reports
+//! `os == .linux` but gets its own source, never evdev.
 //!
 //! ## The contract
 //!
@@ -86,7 +88,12 @@ pub fn select(comptime os: std.Target.Os.Tag, comptime abi: std.Target.Abi, comp
         if (android) return @import("sources/android/android.zig");
         if (os == .windows) return @import("sources/xinput.zig");
         if (apple) return @import("sources/apple_gc.zig");
+        if (os == .emscripten) return @import("sources/web.zig");
         return @import("sources/null.zig");
+    }
+    if (std.mem.eql(u8, request, "web")) {
+        if (os != .emscripten) @compileError("labelle-gamepad: `.source = .web` is for wasm (emscripten) only; use `.auto`");
+        return @import("sources/web.zig");
     }
     if (std.mem.eql(u8, request, "apple_gc")) {
         if (!apple) @compileError("labelle-gamepad: `.source = .apple_gc` is for macOS, iOS and tvOS only; use `.auto`");
@@ -125,6 +132,7 @@ const xinput_source = @import("sources/xinput.zig");
 const android_source = @import("sources/android/android.zig");
 const sdl2_source = @import("sources/sdl2.zig");
 const apple_gc_source = @import("sources/apple_gc.zig");
+const web_source = @import("sources/web.zig");
 
 test "select: .none is the null source on every target" {
     try std.testing.expect(select(.linux, .gnu, "none") == null_source);
@@ -178,8 +186,22 @@ test "select: .auto and .apple_gc pick GameController on macOS, iOS and tvOS" {
     try std.testing.expect(select(.linux, .gnu, "auto") != apple_gc_source);
 }
 
+test "select: .auto and .web pick the browser source on wasm (emscripten)" {
+    try std.testing.expect(select(.emscripten, .none, "auto") == web_source);
+    try std.testing.expect(select(.emscripten, .none, "web") == web_source);
+    try std.testing.expect(select(.emscripten, .none, "none") == null_source);
+    try std.testing.expect(select(.linux, .gnu, "auto") != web_source);
+}
+
 test "select: .auto falls back to the null source where no native source exists" {
-    try std.testing.expect(select(.emscripten, .none, "auto") == null_source);
+    try std.testing.expect(select(.freestanding, .none, "auto") == null_source);
+    try std.testing.expect(select(.wasi, .musl, "auto") == null_source);
+}
+
+test "the web source satisfies the contract on every host" {
+    comptime assertContract(web_source);
+    try std.testing.expectEqualStrings("web", web_source.name);
+    _ = @import("sources/web.zig");
 }
 
 test "the null source satisfies the contract and reads idle" {
