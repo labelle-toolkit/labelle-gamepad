@@ -245,10 +245,22 @@ The web source ([`src/sources/web.zig`](src/sources/web.zig)) reads the
 browser's Gamepad API through a small JavaScript library,
 [`web/gamepad.lib.js`](web/gamepad.lib.js). `plugin.labelle` declares it as
 `.web_js`, and labelle-web adds it to the emcc link, so a game needs no
-JavaScript of its own. That needs **labelle-web 0.9.0** and **labelle-assembler
-0.151.0** or later. An older toolchain does not pass the library, and the wasm
-link then fails on the undefined `labelle_gamepad_web_*` symbols. On such a
-toolchain, set `.source = .none` for web builds.
+JavaScript of its own.
+
+**Toolchain for wasm builds.** Use **labelle-web 0.9.0** (the `web` platform
+provider) and **labelle-assembler 0.151.0** or later. Older combinations fail
+in one of two ways, depending on the assembler:
+
+- **Assembler 0.151.0 or later** collects `.web_js` on every wasm build,
+  whatever `.source` is, so `.source = .none` does not help. Without the
+  labelle-web provider, `labelle generate` stops with
+  `PluginWebJsNeedsPlatformProvider`. With labelle-web older than 0.9.0, which
+  has no `link` stage, the build stops at configure with a `@compileError`.
+  The only fix is labelle-web 0.9.0 or later.
+- **Assembler older than 0.151.0** ignores `.web_js`, so the library never
+  reaches the link. With `.source = .auto` or `.web`, the wasm link fails on
+  the undefined `labelle_gamepad_web_*` symbols. Here `.source = .none` works
+  around it (no controllers on the web). Upgrading the toolchain fixes it.
 
 - **Slots** are the browser's `Gamepad.index`, 0 to 3, stable while the pad
   stays connected.

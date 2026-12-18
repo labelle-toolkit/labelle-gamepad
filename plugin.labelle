@@ -39,8 +39,12 @@
     },
     // The web source's JavaScript (src/sources/web.zig): an emcc
     // --js-library with the `labelle_gamepad_web_*` functions. labelle-web
-    // (0.9.0+, with assembler 0.151.0+) adds it to the wasm link; other
-    // targets ignore it (labelle-toolkit/labelle-web#55).
+    // 0.9.0+ adds it to the wasm link; other targets ignore it
+    // (labelle-toolkit/labelle-web#55). Assembler 0.151.0+ collects it on
+    // every wasm build whatever `.source` is, so a wasm build needs the
+    // labelle-web provider at 0.9.0+ (`.source = .none` does not avoid that).
+    // Only an assembler older than 0.151.0 ignores it, and there
+    // `.source = .none` avoids the undefined symbols. See README "Web (wasm)".
     .web_js = .{
         .library = "web/gamepad.lib.js",
     },
