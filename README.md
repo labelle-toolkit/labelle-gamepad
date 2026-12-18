@@ -17,11 +17,11 @@ Epic, [#1](https://github.com/labelle-toolkit/labelle-gamepad/issues/1).
 | iOS, tvOS | same GameController source, plus the Siri Remote as `.dpad_remote` | this repo, compile-checked in CI |
 | Android | InputManager (JNI) for hotplug, `AInputEvent`s through `core.android` for state | this repo, see [Android](#android) |
 | Windows, Linux, macOS (opt-in) | SDL2 GameController (loaded at runtime): PlayStation, Switch and anything SDL maps, up to 8 | this repo, see [SDL2](#sdl2-opt-in) |
-| everything else | null source (no controllers) | native sources below |
+| Web (wasm) | browser Gamepad API, pads with the standard layout, up to 4 | this repo, see [Web](#web-wasm) |
+| everything else | null source (no controllers) | |
 
-> Native sources land one at a time: next is web ([#8](https://github.com/labelle-toolkit/labelle-gamepad/issues/8)).
-> Until a target's source ships, that target uses the null source: the game
-> builds and runs and sees no controller.
+> A target with no native source uses the null source: the game builds and
+> runs and sees no controller.
 
 ## Declare the plugin
 
@@ -45,7 +45,7 @@ The name must be `gamepad`: the generated build looks the module up as
 
 | Param         | Type | Default | Meaning |
 |---------------|------|---------|---------|
-| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the Android source on Android, XInput on Windows, GameController on macOS, iOS and tvOS, the null source where none exists yet). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.android` the Android one, `.xinput` the Windows one and `.apple_gc` the Apple one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
+| `source`      | enum | `.auto` | Which platform source to compile in. `.auto` picks the native source for the target (evdev on desktop Linux, the Android source on Android, XInput on Windows, GameController on macOS, iOS and tvOS, the browser Gamepad API on wasm, the null source where none exists). `.none` compiles the null source everywhere. `.evdev` forces the Linux source, `.android` the Android one, `.xinput` the Windows one, `.apple_gc` the Apple one and `.web` the browser one; each is a compile error on other targets. `.sdl2` is the opt-in [SDL2 source](#sdl2-opt-in) on Windows, desktop Linux and macOS; `.auto` never picks it. |
 | `hidapi`      | bool | `false` | SDL2 HIDAPI drivers for PlayStation and Switch pads. Off by default: on connect, its device init can block for seconds. Only the SDL2 source reads it. |
 | `max_players` | i64  | `8`     | Player slots in the ControllerManager, 1 to 64. |
 
@@ -239,6 +239,46 @@ The C file needs the NDK headers, so the game compiles it:
 labelle-core, so the listener lands in the list the backend dispatches.
 Standalone, `build.zig` fetches labelle-core 3.1.0 for Android targets only.
 
+## Web (wasm)
+
+The web source ([`src/sources/web.zig`](src/sources/web.zig)) reads the
+browser's Gamepad API through a small JavaScript library,
+[`web/gamepad.lib.js`](web/gamepad.lib.js). `plugin.labelle` declares it as
+`.web_js`, and labelle-web adds it to the emcc link, so a game needs no
+JavaScript of its own.
+
+**Toolchain for wasm builds.** Use **labelle-web 0.9.0** (the `web` platform
+provider) and **labelle-assembler 0.151.0** or later. Older combinations fail
+in one of two ways, depending on the assembler:
+
+- **Assembler 0.151.0 or later** collects `.web_js` on every wasm build,
+  whatever `.source` is, so `.source = .none` does not help. Without the
+  labelle-web provider, `labelle generate` stops with
+  `PluginWebJsNeedsPlatformProvider`. With labelle-web older than 0.9.0, which
+  has no `link` stage, the build stops at configure with a `@compileError`.
+  The only fix is labelle-web 0.9.0 or later.
+- **Assembler older than 0.151.0** ignores `.web_js`, so the library never
+  reaches the link. With `.source = .auto` or `.web`, the wasm link fails on
+  the undefined `labelle_gamepad_web_*` symbols. Here `.source = .none` works
+  around it (no controllers on the web). Upgrading the toolchain fixes it.
+
+- **Slots** are the browser's `Gamepad.index`, 0 to 3, stable while the pad
+  stays connected.
+- **Layout:** only pads the browser reports with `mapping: "standard"` are
+  used. The W3C standard layout maps straight onto the canonical buttons and
+  axes, so sticks read with +Y down and the triggers (standard buttons 6
+  and 7) read in [0, 1]. A pad with no known layout gets no connect event and
+  reads idle, and `describe` lists it with `unavailable_reason = .unsupported`.
+- **Hotplug** is polled once per frame, and the `gamepadconnected` /
+  `gamepaddisconnected` events catch a pad unplugged and plugged back
+  between two frames.
+- **Identity:** the name is `Gamepad.id`, and the type is guessed from it.
+  Browsers give no stable `guid`.
+- **Browsers** show a pad to a page only after the user presses a button on
+  it while the page has focus.
+
+Rumble (`vibrationActuator`) is not supported.
+
 ## Develop
 
 Zig 0.17.1.
@@ -258,9 +298,11 @@ CI runs the tests on Linux, macOS and Windows (with an NDK on the host, they
 include the Android JNI glue's setup against a fake JNIEnv,
 `tests/jni_harness_test.zig`), the compile check for Linux
 (glibc, musl, Android, with the JNI glue against the runner's NDK), Windows,
-macOS, iOS and tvOS targets, and the uinput runtime check on Linux. iOS and
-tvOS cannot be linked without an Apple SDK, so their check compiles the tests
-to objects; Android's does too, since only a game links the NDK. For Android,
+macOS, iOS, tvOS and wasm32-emscripten targets, the web source's JavaScript
+under Node against a fake `navigator` (`tests/web/gamepad_lib_test.mjs`), and
+the uinput runtime check on Linux. iOS and tvOS cannot be linked without an
+Apple SDK, and only emcc links wasm32-emscripten, so their checks compile the
+tests to objects; Android's does too, since only a game links the NDK. For Android,
 CI also builds a minimal bgfx game with this plugin (`android-apk`,
 `tests/android_e2e/run.py`) and runs it on an x86_64 emulator
 (`android-emulator`, `tests/android_e2e/emulator.sh`): a uinput pad is created
