@@ -1,5 +1,6 @@
 // Tests for web/gamepad.lib.js, the web source's Emscripten --js-library
-// (labelle-toolkit/labelle-gamepad#55). Run with `node --test tests/web/`.
+// (labelle-toolkit/labelle-gamepad#55). Run with `node --test 'tests/web/*.mjs'`
+// (quoted: Node expands the glob itself; a bare directory fails on Node 22).
 //
 // The library is evaluated in a vm context that stands in for the Emscripten
 // runtime: `addToLibrary` captures the entries, `$name` entries become
@@ -43,7 +44,7 @@ function load({ pads = [], getGamepads } = {}) {
   vm.runInContext(libSource, ctx, { filename: libPath });
   assert.ok(lib, 'the file calls addToLibrary');
   for (const [key, value] of Object.entries(lib)) {
-    if (key.endsWith('__deps')) continue;
+    if (key.endsWith('__deps') || key.endsWith('__sig')) continue;
     if (key.startsWith('$')) {
       // Emscripten emits `$name: value` as a global `name`; arrays and
       // objects are fresh per build.
@@ -69,6 +70,37 @@ test('every exported function is prefixed labelle_gamepad_', () => {
     if (key.startsWith('$')) assert.match(key, /^\$labelleGamepad/);
     else assert.match(key, /^labelle_gamepad_web_/);
   }
+});
+
+test('every library function declares a __sig with unsigned pointers', () => {
+  const { lib } = load();
+  const want = {
+    labelle_gamepad_web_init: 'v',
+    labelle_gamepad_web_sample: 'iipi',
+    labelle_gamepad_web_take_edges: 'ii',
+    labelle_gamepad_web_id: 'iipi',
+  };
+  for (const [name, sig] of Object.entries(want)) assert.equal(lib[`${name}__sig`], sig, name);
+});
+
+test('sample: a pointer past 2 GB (negative as i32) still indexes forward', () => {
+  // Emscripten hands a `p` argument over unsigned; `>>>` keeps it so.
+  const p = pad({ buttons: [{ pressed: true, value: 1 }] });
+  const { call, ctx } = load({ pads: [p] });
+  const heap = new Float32Array(32);
+  ctx.HEAPF32 = new Proxy(heap, {
+    set(target, key, v) {
+      const i = Number(key);
+      if (Number.isInteger(i)) {
+        assert.ok(i >= 0, `index ${i} is unsigned`);
+        target[i % 32] = v;
+        return true;
+      }
+      target[key] = v;
+      return true;
+    },
+  });
+  assert.equal(call('labelle_gamepad_web_sample', 0, 0x80000000, 21), 1);
 });
 
 test('sample: no pad at the index reads 0 and writes nothing', () => {

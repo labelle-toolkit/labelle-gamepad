@@ -13,11 +13,17 @@
 //!   the same while the pad stays connected. Indexes past `MAX_PADS` are
 //!   ignored (browsers number from 0 and reuse freed indexes).
 //! * **Hotplug by polling.** Each refresh samples every index. A slot whose
-//!   presence changed gets one pending edge. A pad unplugged and plugged back
+//!   presence changed queues one edge. A pad unplugged and plugged back
 //!   between two refreshes reads present both times, so the event count from
-//!   the JavaScript turns it into a disconnect plus a connect. `pollEvents`
-//!   upholds the edge-ack invariant (`types.GamepadEvent`): a slot's reported
-//!   state advances only when its event was written to `out`.
+//!   the JavaScript turns it into a queued disconnect plus a connect. Each
+//!   slot keeps its undelivered edges in order (`Pad.queue`), and a connect
+//!   carries the name it was detected with. `pollEvents` upholds the edge-ack
+//!   invariant (`types.GamepadEvent`): an edge leaves the queue, and the
+//!   slot's reported state advances, only when its event was written to
+//!   `out`. Only past `EDGE_QUEUE_CAP` undelivered edges, the oldest full
+//!   connect/disconnect cycle is dropped; the slot's final state is kept.
+//!   When a connect is delivered the slot's button history restarts, so a
+//!   button held on a replacement pad still reads as a press.
 //! * **Mapping.** Only pads whose `mapping` is `"standard"` are used: the W3C
 //!   standard layout maps straight onto the canonical buttons and axes
 //!   (`standard_button_map`). A non-standard pad has no known layout. It gets
@@ -178,6 +184,23 @@ fn axesFrom(raw: [SAMPLE_LEN]f32) [AXIS_COUNT]f32 {
 
 // ── State ──────────────────────────────────────────────────────────────
 
+/// Undelivered hotplug edges a slot holds before it drops the oldest full
+/// connect/disconnect cycle. Even, so a dropped pair keeps the queue
+/// alternating.
+pub const EDGE_QUEUE_CAP: usize = 8;
+
+/// One undelivered hotplug edge. A connect keeps the identity the pad had
+/// when it was detected, so it survives a later unplug or replacement.
+const Edge = struct {
+    connecting: bool,
+    name: [types.NAME_CAPACITY:0]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    fn nameSlice(e: *const Edge) []const u8 {
+        return e.name[0..e.name_len];
+    }
+};
+
 const Pad = struct {
     /// Live: the last sample found a standard-layout pad at this index.
     connected: bool = false,
@@ -185,10 +208,10 @@ const Pad = struct {
     nonstandard: bool = false,
     /// What `pollEvents` last delivered for this slot (edge-ack state).
     reported: bool = false,
-    /// Live transitions not delivered yet: 0, 1 or 2. `reported` toggled
-    /// `pending` times equals `connected`; past 2 a full cycle is folded
-    /// away (2 is kept for an even count, 1 for an odd one).
-    pending: u8 = 0,
+    /// Undelivered edges, oldest first. They alternate, starting from
+    /// `!reported`, and the last one matches `connected`.
+    queue: [EDGE_QUEUE_CAP]Edge = @splat(.{ .connecting = false }),
+    queue_len: usize = 0,
     /// Latest raw sample; zero while not connected.
     raw: [SAMPLE_LEN]f32 = @splat(0),
     pad_name: [types.NAME_CAPACITY:0]u8 = @splat(0),
@@ -199,6 +222,28 @@ const Pad = struct {
 
     fn nameSlice(p: *const Pad) []const u8 {
         return p.pad_name[0..p.name_len];
+    }
+
+    /// Queue an edge; a connect takes the slot's current name. Past
+    /// `EDGE_QUEUE_CAP`, the oldest two edges (one full cycle) go first.
+    fn push(p: *Pad, connecting: bool) void {
+        if (p.queue_len == EDGE_QUEUE_CAP) {
+            std.mem.copyForwards(Edge, p.queue[0 .. EDGE_QUEUE_CAP - 2], p.queue[2..EDGE_QUEUE_CAP]);
+            p.queue_len -= 2;
+        }
+        var e = Edge{ .connecting = connecting };
+        if (connecting) {
+            e.name = p.pad_name;
+            e.name_len = p.name_len;
+        }
+        p.queue[p.queue_len] = e;
+        p.queue_len += 1;
+    }
+
+    /// Drop the oldest edge after it was delivered.
+    fn popFront(p: *Pad) void {
+        std.mem.copyForwards(Edge, p.queue[0 .. p.queue_len - 1], p.queue[1..p.queue_len]);
+        p.queue_len -= 1;
     }
 };
 
@@ -228,8 +273,8 @@ fn readName(b: Backend, p: *Pad, index: u32) void {
     @memset(p.pad_name[p.name_len..], 0);
 }
 
-/// Sample every index. Updates `connected`, `nonstandard`, `raw` and the
-/// name only; `update()` derives the state.
+/// Sample every index. Updates `connected`, `nonstandard`, `raw`, the name
+/// and the edge queue only; `update()` derives the state.
 fn refresh() void {
     const b = backend orelse return;
     for (&pads, 0..) |*p, i| {
@@ -240,21 +285,23 @@ fn refresh() void {
         const ok = presence == .standard;
         const was_known = p.connected or p.nonstandard;
         p.nonstandard = presence == .nonstandard;
-        if (ok != p.connected) {
-            p.connected = ok;
-            p.pending = if (p.pending == 2) 1 else p.pending + 1;
-        } else if (ok and edges >= 2 and p.pending == 0) {
-            // Unplugged and plugged back between two samples: still present,
-            // but the game must see the disconnect and the new connect.
-            p.pending = 2;
-        }
-        if (ok) p.raw = raw else p.raw = @splat(0);
+        // The name first: a connect queued below takes it.
         if (presence == .absent) {
             p.name_len = 0;
             @memset(&p.pad_name, 0);
         } else if (!was_known or edges > 0) {
             readName(b, p, index);
         }
+        if (ok != p.connected) {
+            p.connected = ok;
+            p.push(ok);
+        } else if (ok and edges >= 2) {
+            // Unplugged and plugged back between two samples: still present,
+            // but the game must see the disconnect and the new connect.
+            p.push(false);
+            p.push(true);
+        }
+        if (ok) p.raw = raw else p.raw = @splat(0);
     }
 }
 
@@ -262,29 +309,34 @@ fn refresh() void {
 /// that refresh instead of sampling again (as in the XInput source, #26).
 var polled_since_update: bool = false;
 
-/// Drain hotplug edges: every undelivered transition of every slot, in
-/// order. A slot's delivered state advances only when its event fits in
-/// `out`, so an edge that doesn't fit re-fires next call.
+/// Drain hotplug edges: every undelivered edge of every slot, in order. An
+/// edge leaves its slot's queue only when its event fits in `out`, so an
+/// edge that doesn't fit re-fires next call.
 pub fn pollEvents(out: []GamepadEvent) usize {
     if (!initialized) init();
     refresh();
     polled_since_update = true;
     var written: usize = 0;
     for (&pads, 0..) |*p, i| {
-        while (p.pending > 0) : (p.pending -= 1) {
+        while (p.queue_len > 0) {
             if (written == out.len) return written;
             const slot: u32 = @intCast(i);
-            const connecting = !p.reported;
-            if (connecting) {
-                var ev = GamepadEvent.connected(slot, p.nameSlice());
+            const e = &p.queue[0];
+            if (e.connecting) {
+                var ev = GamepadEvent.connected(slot, e.nameSlice());
                 ev.source_class = .gamepad;
-                ev.type_hint = mapping.typeHintFromName(p.nameSlice());
+                ev.type_hint = mapping.typeHintFromName(e.nameSlice());
                 out[written] = ev;
+                // A new pad in the slot: its held buttons are new presses,
+                // never a continuation of the previous pad's.
+                p.prev_buttons = @splat(false);
+                p.cur_buttons = @splat(false);
             } else {
                 out[written] = GamepadEvent.disconnected(slot);
             }
             written += 1;
-            p.reported = connecting;
+            p.reported = e.connecting;
+            p.popFront();
         }
     }
     return written;
@@ -332,7 +384,7 @@ pub fn update() void {
 
 /// Connected now, and every edge of the slot delivered.
 fn live(p: *const Pad) bool {
-    return p.connected and p.reported and p.pending == 0;
+    return p.connected and p.reported and p.queue_len == 0;
 }
 
 pub fn isAvailable(slot: u32) bool {
@@ -532,15 +584,106 @@ test "web: a connect that did not fit is still delivered after a quick unplug" {
     defer deinit();
 
     var evs: [4]GamepadEvent = undefined;
-    Fake.plug(1, .standard, "pad");
+    Fake.plug(1, .standard, "Xbox Wireless Controller");
     try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0])); // no room
     Fake.unplug(1);
     try testing.expectEqual(@as(usize, 1), pollEvents(evs[0..1]));
     try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    // The connect keeps the identity it was detected with, after the unplug.
+    try testing.expectEqualStrings("Xbox Wireless Controller", evs[0].nameSlice());
+    try testing.expectEqual(types.TypeHint.xbox, evs[0].type_hint);
     try testing.expectEqual(@as(usize, 1), pollEvents(&evs));
     try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
     try testing.expectEqual(@as(usize, 0), pollEvents(&evs));
     try testing.expect(!isAvailable(1));
+}
+
+test "web: a held connect keeps its pad's identity when another pad replaces it first" {
+    Fake.install();
+    defer deinit();
+
+    var evs: [4]GamepadEvent = undefined;
+    Fake.plug(0, .standard, "054c-0ce6-DualSense Wireless Controller");
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0])); // no room
+    Fake.unplug(0);
+    Fake.plug(0, .standard, "Xbox Wireless Controller");
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0])); // still no room
+    try testing.expectEqual(@as(usize, 3), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[0].kind);
+    try testing.expectEqualStrings("054c-0ce6-DualSense Wireless Controller", evs[0].nameSlice());
+    try testing.expectEqual(types.TypeHint.playstation, evs[0].type_hint);
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[1].kind);
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[2].kind);
+    try testing.expectEqualStrings("Xbox Wireless Controller", evs[2].nameSlice());
+    try testing.expect(isAvailable(0));
+}
+
+test "web: undelivered edges across several samples are all delivered, in order" {
+    Fake.install();
+    defer deinit();
+
+    Fake.plug(2, .standard, "pad");
+    try testing.expectEqual(@as(usize, 1), drain());
+    update();
+
+    var evs: [8]GamepadEvent = undefined;
+    // Disconnect, reconnect, disconnect over three samples with no room.
+    Fake.unplug(2);
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    Fake.plug(2, .standard, "pad");
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    Fake.unplug(2);
+    try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    try testing.expectEqual(@as(usize, 3), pollEvents(&evs));
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[0].kind);
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[1].kind);
+    try testing.expectEqual(GamepadEvent.Kind.disconnected, evs[2].kind);
+    try testing.expect(!isAvailable(2));
+}
+
+test "web: past the queue cap the oldest full cycle goes, and the final state holds" {
+    Fake.install();
+    defer deinit();
+
+    var evs: [16]GamepadEvent = undefined;
+    // EDGE_QUEUE_CAP + 1 edges with no room: connect, disconnect, ... connect.
+    var k: usize = 0;
+    while (k < EDGE_QUEUE_CAP + 1) : (k += 1) {
+        if (k % 2 == 0) Fake.plug(0, .standard, "pad") else Fake.unplug(0);
+        try testing.expectEqual(@as(usize, 0), pollEvents(evs[0..0]));
+    }
+    const n = pollEvents(&evs);
+    try testing.expectEqual(EDGE_QUEUE_CAP - 1, n);
+    for (evs[0..n], 0..) |ev, j| {
+        const want: GamepadEvent.Kind = if (j % 2 == 0) .connected else .disconnected;
+        try testing.expectEqual(want, ev.kind);
+    }
+    try testing.expectEqual(GamepadEvent.Kind.connected, evs[n - 1].kind);
+    update();
+    try testing.expect(isAvailable(0));
+}
+
+test "web: a button held on a replacement pad reads as a press" {
+    Fake.install();
+    defer deinit();
+
+    Fake.plug(1, .standard, "first pad");
+    Fake.raw[1] = withButton(0, 1);
+    _ = drain();
+    update();
+    try testing.expect(isButtonPressed(1, btn(.right_face_down)));
+    _ = drain();
+    update();
+    try testing.expect(!isButtonPressed(1, btn(.right_face_down))); // held
+
+    // Swapped for another pad between frames, the same button held on it.
+    Fake.unplug(1);
+    Fake.plug(1, .standard, "second pad");
+    Fake.raw[1] = withButton(0, 1);
+    try testing.expectEqual(@as(usize, 2), drain());
+    update();
+    try testing.expect(isButtonDown(1, btn(.right_face_down)));
+    try testing.expect(isButtonPressed(1, btn(.right_face_down)));
 }
 
 test "web: a non-standard pad gets no events, reads idle and is described as unsupported" {

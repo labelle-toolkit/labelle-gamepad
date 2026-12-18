@@ -36,6 +36,9 @@ addToLibrary({
     return null;
   },
 
+  // `__sig`: i = i32, p = pointer, v = void. With `p`, Emscripten hands a
+  // pointer over unsigned, so a heap past 2 GB still addresses correctly.
+  labelle_gamepad_web_init__sig: 'v',
   labelle_gamepad_web_init__deps: ['$labelleGamepadEdges', '$labelleGamepadListening'],
   labelle_gamepad_web_init: () => {
     if (labelleGamepadListening) return;
@@ -52,11 +55,12 @@ addToLibrary({
   // Fill out[0..len) as floats: the standard layout's button values, then its
   // axes. Returns 0 when no pad is at `index`, 1 for a pad with
   // `mapping === "standard"`, 2 for one with no known layout.
+  labelle_gamepad_web_sample__sig: 'iipi',
   labelle_gamepad_web_sample__deps: ['$labelleGamepadGet'],
   labelle_gamepad_web_sample: (index, out, len) => {
     const p = labelleGamepadGet(index);
     if (!p) return 0;
-    const base = out >> 2;
+    const base = out >>> 2; // unsigned: a pointer past 2 GB stays positive
     const buttons = p.buttons || [];
     const axes = p.axes || [];
     const nb = Math.min(buttons.length, 17);
@@ -75,6 +79,7 @@ addToLibrary({
     return p.mapping === 'standard' ? 1 : 2;
   },
 
+  labelle_gamepad_web_take_edges__sig: 'ii',
   labelle_gamepad_web_take_edges__deps: ['$labelleGamepadEdges'],
   labelle_gamepad_web_take_edges: (index) => {
     const n = labelleGamepadEdges[index] || 0;
@@ -84,6 +89,7 @@ addToLibrary({
 
   // Write Gamepad.id as UTF-8 into buf (at most cap - 1 bytes and a NUL) and
   // return the byte count before the NUL.
+  labelle_gamepad_web_id__sig: 'iipi',
   labelle_gamepad_web_id__deps: ['$labelleGamepadGet', '$stringToUTF8'],
   labelle_gamepad_web_id: (index, buf, cap) => {
     const p = labelleGamepadGet(index);

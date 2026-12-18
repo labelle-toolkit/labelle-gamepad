@@ -81,8 +81,10 @@ jobs:
         with:
           node-version: '22'
 
+      # An explicit, quoted glob: on Node 22 a bare directory argument is
+      # itself taken as a test file and fails with MODULE_NOT_FOUND.
       - name: Test web/gamepad.lib.js
-        run: node --test tests/web/
+        run: node --test 'tests/web/*.mjs'
 
   # Linux evdev source at runtime, with no hardware: uinput creates two
   # virtual pads, and tools/evdev_probe.zig watches them through the
